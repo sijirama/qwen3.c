@@ -1,5 +1,7 @@
+
 #define _POSIX_C_SOURCE 200809L
 #define PCRE2_CODE_UNIT_WIDTH 8
+
 #include <inttypes.h>
 #include <math.h>
 #include <stddef.h>
@@ -12,6 +14,9 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <wchar.h>
+
+#define QWEN3_IM_START 151644
+#define QWEN3_IM_END   151645
 
 struct Qwen3Tokenizer {
     char** vocab;  // array of strings
@@ -482,6 +487,11 @@ bool read_gguf_metadata(FILE* file, const struct GGUFHeader* header,
         if(!ok) return false;
     }
 
+    if(tokenizer->vocab_size > UINT32_MAX)
+        return false;
+
+    config->vocab_size = (uint32_t)tokenizer->vocab_size;
+
     // Minimal sanity checks.
     if(config->num_layers == 0 || config->hidden_size == 0 || config->num_heads == 0 ||
        config->num_kv_heads == 0 || config->num_heads % config->num_kv_heads != 0) {
@@ -546,6 +556,26 @@ bool read_gguf_tensor_infos(FILE* file, const struct GGUFHeader* header,
     return true;
 }
 
+// we used this function to look for some tokens and get their ids
+bool qwen3_token_id(
+    const struct Qwen3Tokenizer *tokenizer,
+    const char *token,
+    uint32_t *id
+) {
+    if (!tokenizer || !tokenizer->vocab || !token || !id)
+        return false;
+
+    for (size_t i = 0; i < tokenizer->vocab_size; i++) {
+        if (tokenizer->vocab[i] &&
+            strcmp(tokenizer->vocab[i], token) == 0) {
+            *id = (uint32_t)i;
+            return true;
+        }
+    }
+
+    return false;
+}
+
 bool qwen3_map_file(const char* path, struct GGUFTensorInfo* infos,
                     uint64_t tensor_data_start, struct Qwen3Model* model) {
     FILE* file = fopen(path, "rb");
@@ -597,6 +627,7 @@ bool qwen3_map_file(const char* path, struct GGUFTensorInfo* infos,
 
     bool found_output_norm = false;
     bool found_token_embedding = false;
+    bool found_output = false;
 
     // The first version of the loader assumed output_norm.weight and
     // token_embd.weight were tensor descriptors 0 and 1. That was true in
@@ -632,8 +663,13 @@ bool qwen3_map_file(const char* path, struct GGUFTensorInfo* infos,
 
         if(strcmp(name, "token_embd.weight") == 0) {
             model->token_embedding = tensor;
-            print_tensor_metadata(&tensor);
             found_token_embedding = true;
+            continue;
+        }
+
+        if(strcmp(name, "output.weight") == 0) {
+            model->output = tensor;
+            found_output = true;
             continue;
         }
 
@@ -680,6 +716,13 @@ bool qwen3_map_file(const char* path, struct GGUFTensorInfo* infos,
     if(!found_output_norm || !found_token_embedding) {
         fprintf(stderr, "Missing output norm or token embedding tensor\n");
         goto fail_mapped;
+    }
+
+    // Qwen3-0.6B uses tied input/output embeddings: this GGUF has no
+    // separate output.weight tensor, so the LM head reads token_embd.weight.
+    if(!found_output) {
+        model->output = model->token_embedding;
+        found_output = true;
     }
 
     for(uint32_t i = 0; i < model->config.num_layers; i++) {
@@ -1106,6 +1149,158 @@ bool qwen3_tokenize(struct Qwen3Tokenizer* tokenizer, struct ChunkList* chunks,
     return true;
 }
 
+bool prepare_prompt(
+    struct Qwen3Tokenizer *tokenizer,
+    const char *prompt,
+    struct TokenIDs *output
+) {
+    if (!tokenizer || !prompt || !output)
+        return false;
+
+    // Qwen3 chat format:
+    // <|im_start|>user\n{prompt}<|im_end|>
+    // <|im_start|>assistant\n
+
+    const char *prefix = "user\n";
+    const char *suffix = "assistant\n";
+
+    size_t prompt_len = strlen(prompt);
+    size_t prefix_len = strlen(prefix);
+    size_t suffix_len = strlen(suffix);
+
+    if (prompt_len > SIZE_MAX - prefix_len - suffix_len - 4)
+        return false;
+
+    size_t capacity = prefix_len + prompt_len + suffix_len + 4;
+
+    // Temporary text: "user\n{prompt}"
+    char *user_text = malloc(prefix_len + prompt_len + 1);
+    if (!user_text)
+        return false;
+
+    memcpy(user_text, prefix, prefix_len);
+    memcpy(user_text + prefix_len, prompt, prompt_len + 1);
+
+    struct TokenIDs result = {0};
+    result.items = malloc(capacity * sizeof(uint32_t));
+
+    if (!result.items) {
+        free(user_text);
+        return false;
+    }
+
+    // 1. <|im_start|>
+    result.items[result.count++] = QWEN3_IM_START;
+
+    // 2. Tokenize "user\n{prompt}"
+    struct ChunkList chunks =
+        qwen2_pre_tokenize(user_text, strlen(user_text));
+
+    if (!qwen3_tokenize(tokenizer, &chunks, &result, user_text)) {
+        free(chunks.items);
+        goto cleanup;
+    }
+
+    free(chunks.items);
+
+    // 3. <|im_end|>
+    result.items[result.count++] = QWEN3_IM_END;
+
+    // 4. <|im_start|>
+    result.items[result.count++] = QWEN3_IM_START;
+
+    // 5. Tokenize "assistant\n"
+    chunks = qwen2_pre_tokenize(suffix, suffix_len);
+
+    if (!qwen3_tokenize(tokenizer, &chunks, &result, suffix)) {
+        free(chunks.items);
+        goto cleanup;
+    }
+
+    free(chunks.items);
+
+    *output = result;
+    free(user_text);
+    return true;
+
+cleanup:
+    free(result.items);
+    free(user_text);
+    return false;
+}
+
+bool qwen3_decode(
+    const struct Qwen3Tokenizer *tokenizer,
+    const uint32_t *token_ids,
+    size_t n_tokens,
+    char *output,
+    size_t output_capacity
+) {
+    if (!tokenizer || !tokenizer->vocab ||
+        (!token_ids && n_tokens != 0) ||
+        !output || output_capacity == 0)
+        return false;
+
+    uint32_t byte_map[256];
+    bytes_to_unicode(byte_map);
+
+    size_t out_len = 0;
+
+    for (size_t t = 0; t < n_tokens; t++) {
+        uint32_t id = token_ids[t];
+
+        if (id >= tokenizer->vocab_size)
+            return false;
+
+        const char *piece = tokenizer->vocab[id];
+        if (!piece)
+            return false;
+
+        // Special tokens are handled by the generation loop.
+        // Don't send their literal strings through this decoder.
+        if (piece[0] == '<' && piece[1] == '|')
+            continue;
+
+        const unsigned char *p = (const unsigned char *)piece;
+
+        while (*p) {
+            uint32_t cp;
+
+            // Decode one UTF-8 code point.
+            if (*p < 0x80) {
+                cp = *p++;
+            } else if ((*p & 0xE0) == 0xC0 &&
+                       p[1] && (p[1] & 0xC0) == 0x80) {
+                cp = ((uint32_t)(p[0] & 0x1F) << 6) |
+                     (uint32_t)(p[1] & 0x3F);
+                p += 2;
+            } else {
+                return false;
+            }
+
+            // Reverse the byte-to-Unicode mapping.
+            bool found = false;
+
+            for (size_t b = 0; b < 256; b++) {
+                if (byte_map[b] == cp) {
+                    if (out_len >= output_capacity - 1)
+                        return false;
+
+                    output[out_len++] = (char)b;
+                    found = true;
+                    break;
+                }
+            }
+
+            if (!found)
+                return false;
+        }
+    }
+
+    output[out_len] = '\0';
+    return true;
+}
+
 // ============================================================
 // KERNELS
 // ============================================================
@@ -1126,6 +1321,18 @@ inline bool mulvec(float * a, float * b, float * c, size_t n){
         c[i] = a[i] * b[i];
     }
     return true;
+}
+
+uint32_t argmax(const float *logits, size_t vocab_size) {
+    uint32_t best = 0;
+
+    for (size_t i = 1; i < vocab_size; i++) {
+        if (logits[i] > logits[best]) {
+            best = (uint32_t)i;
+        }
+    }
+
+    return best;
 }
 
 bool embed_lookup_scalar_FP32 (
@@ -1207,6 +1414,41 @@ bool rmsnorm_scalar(
     return true;
 }
 
+bool rms_norm_heads_inplace(
+    const struct Tensor *weight,
+    float *x,
+    size_t n_tokens,
+    size_t n_heads,
+    size_t head_dim,
+    float eps
+) {
+    if (!weight || !weight->data || !x || head_dim == 0)
+        return false;
+
+    const float *gamma = (const float *)weight->data;
+
+    for (size_t t = 0; t < n_tokens; t++) {
+        for (size_t h = 0; h < n_heads; h++) {
+
+            float *head = x + (t * n_heads + h) * head_dim;
+
+            float sum_sq = 0.0f;
+
+            for (size_t i = 0; i < head_dim; i++) {
+                sum_sq += head[i] * head[i];
+            }
+
+            float inv_rms = 1.0f / sqrtf(sum_sq / head_dim + eps);
+
+            for (size_t i = 0; i < head_dim; i++) {
+                head[i] = head[i] * inv_rms * gamma[i];
+            }
+        }
+    }
+
+    return true;
+}
+
 // ============================================================
 // FORWARD
 // ============================================================
@@ -1254,17 +1496,458 @@ bool rms_norm(const struct Tensor* gamma, const float* input, float* output,
     );
 }
 
-bool attention(const struct Qwen3Layer* layer, const struct Qwen3Config* config,
-               const float* input, float* output, size_t n_tokens) {
-    (void)layer;
-    (void)config;
-    (void)input;
-    (void)output;
-    (void)n_tokens;
+static void rope_rotate_head(
+    float *head,
+    size_t head_dim,
+    size_t position,
+    float rope_theta
+) {
+    const size_t half = head_dim / 2;
 
-    // input shape - [n_tokens, 1024] 
-    
+    for (size_t i = 0; i < half; i++) {
+        float freq = powf(
+            rope_theta,
+            -2.0f * (float)i / (float)head_dim
+        );
+
+        float angle = (float)position * freq;
+        float c = cosf(angle);
+        float s = sinf(angle);
+
+        float x0 = head[i];
+        float x1 = head[i + half];
+
+        head[i]        = x0 * c - x1 * s;
+        head[i + half] = x0 * s + x1 * c;
+    }
+}
+
+void softmax_inplace(float *scores, size_t n) {
+    float max_val = scores[0];
+
+    for (size_t i = 1; i < n; i++) {
+        if (scores[i] > max_val)
+            max_val = scores[i];
+    }
+
+    float sum = 0.0f;
+
+    for (size_t i = 0; i < n; i++) {
+        scores[i] = expf(scores[i] - max_val);
+        sum += scores[i];
+    }
+
+    for (size_t i = 0; i < n; i++) {
+        scores[i] /= sum;
+    }
+}
+
+bool rope_inplace(
+    float *x,
+    size_t n_tokens,
+    size_t n_heads,
+    size_t head_dim,
+    size_t start_pos,
+    float rope_theta
+) {
+    if (!x || head_dim == 0 || head_dim % 2 != 0 ||
+        !isfinite(rope_theta) || rope_theta <= 0.0f)
+        return false;
+
+    for (size_t t = 0; t < n_tokens; t++) {
+        size_t position = start_pos + t;
+
+        if (position < start_pos)
+            return false;
+
+        for (size_t h = 0; h < n_heads; h++) {
+            float *head = x + (t * n_heads + h) * head_dim;
+
+            rope_rotate_head(
+                head,
+                head_dim,
+                position,
+                rope_theta
+            );
+        }
+    }
+
     return true;
+}
+
+static inline float get_q8_0_weight(
+    const block_q8_0 *blocks,
+    size_t blocks_per_row,
+    size_t o,
+    size_t i
+) {
+    size_t row_start = o * blocks_per_row;
+    size_t block_idx = row_start + i / 32;
+    size_t offset = i % 32;
+
+    const block_q8_0 *block = &blocks[block_idx];
+
+    float scale = fp16_to_fp32(block->scale);
+
+    return scale * (float)block->qs[offset];
+}
+
+bool linear_q8_0(
+    const struct Tensor *weight,
+    const float *input,
+    float *output,
+    size_t n_tokens,
+    size_t in_features,
+    size_t out_features
+) {
+    const block_q8_0 *blocks = (const block_q8_0 *)weight->data;
+    size_t blocks_per_row = in_features / 32;
+
+    for (size_t t = 0; t < n_tokens; t++) {
+        for (size_t o = 0; o < out_features; o++) {
+            float sum = 0.0f;
+
+            for (size_t i = 0; i < in_features; i++) {
+                float x = input[t * in_features + i];
+                float w = get_q8_0_weight(blocks, blocks_per_row, o, i);
+
+                sum += x * w;
+            }
+
+            output[t * out_features + o] = sum;
+        }
+    }
+
+    return true;
+}
+
+// Q=XW_Q+b_Q
+// initial implementation can decode the quantized weights 
+// and multiply them against F32 activations.
+
+bool linear(
+    const struct Tensor *weight,
+    const float *input,
+    float *output,
+    size_t n_tokens,
+    size_t in_features,
+    size_t out_features
+){
+    switch (weight->type) {
+        case 8:
+            return linear_q8_0(weight, input, output, n_tokens, in_features, out_features);
+        default:return false;
+    }
+}
+
+void residual_add(float *hidden, const float *scratch, size_t num_values) {
+    for (size_t i = 0; i < num_values; i++) {
+        hidden[i] += scratch[i];
+    }
+}
+
+bool mlp(
+    const struct Qwen3Layer *layer,
+    const struct Qwen3Config *config,
+    const float *input,
+    float *output,
+    size_t n_tokens
+) {
+    if (!layer || !config || !input || !output || n_tokens == 0)
+        return false;
+
+    const size_t hidden_size = config->hidden_size;
+    const size_t intermediate_size = config->intermediate_size;
+
+    if (hidden_size == 0 || intermediate_size == 0 ||
+        n_tokens > SIZE_MAX / intermediate_size ||
+        n_tokens * intermediate_size > SIZE_MAX / sizeof(float))
+        return false;
+
+    const size_t num_values = n_tokens * intermediate_size;
+
+    bool success = false;
+
+    // Both buffers have shape [n_tokens, intermediate_size].
+    float *gate = malloc(num_values * sizeof(float));
+    float *up = malloc(num_values * sizeof(float));
+
+    if (!gate || !up)
+        goto cleanup;
+
+    // 1. Gate projection
+    // [n_tokens, hidden_size] -> [n_tokens, intermediate_size]
+    if (!linear_q8_0(
+        &layer->ffn_gate,
+        input,
+        gate,
+        n_tokens,
+        hidden_size,
+        intermediate_size
+    )) goto cleanup;
+
+    // 2. Up projection
+    // [n_tokens, hidden_size] -> [n_tokens, intermediate_size]
+    if (!linear_q8_0(
+        &layer->ffn_up,
+        input,
+        up,
+        n_tokens,
+        hidden_size,
+        intermediate_size
+    )) goto cleanup;
+
+    // 3. SwiGLU activation
+    // gate = SiLU(gate) * up
+    for (size_t i = 0; i < num_values; i++) {
+        float x = gate[i];
+
+        float silu = x / (1.0f + expf(-x));
+
+        gate[i] = silu * up[i];
+    }
+
+    // 4. Down projection
+    // [n_tokens, intermediate_size] -> [n_tokens, hidden_size]
+    if (!linear_q8_0(
+        &layer->ffn_down,
+        gate,
+        output,
+        n_tokens,
+        intermediate_size,
+        hidden_size
+    )) goto cleanup;
+
+    success = true;
+
+cleanup:
+    free(gate);
+    free(up);
+
+    return success;
+}
+
+bool attention(
+    const struct Qwen3Layer *layer,
+    const struct Qwen3Config *config,
+    const float *input,
+    float *output,
+    size_t n_tokens
+) {
+    if (!layer || !config || !input || !output || n_tokens == 0)
+        return false;
+
+    const size_t num_heads = config->num_heads;
+    const size_t num_kv_heads = config->num_kv_heads;
+    const size_t head_dim = config->head_dim;
+    const size_t hidden_size = config->hidden_size;
+
+    if (num_heads == 0 || num_kv_heads == 0 || head_dim == 0 ||
+        num_heads % num_kv_heads != 0)
+        return false;
+
+    const size_t group_size = num_heads / num_kv_heads;
+
+    // Prevent overflow in dimension and allocation calculations.
+    if (num_heads > SIZE_MAX / head_dim ||
+        num_kv_heads > SIZE_MAX / head_dim)
+        return false;
+
+    const size_t q_dim = num_heads * head_dim;
+    const size_t kv_dim = num_kv_heads * head_dim;
+
+    if (n_tokens > SIZE_MAX / q_dim ||
+        n_tokens > SIZE_MAX / kv_dim ||
+        n_tokens > SIZE_MAX / sizeof(float))
+        return false;
+
+    const size_t q_count = n_tokens * q_dim;
+    const size_t kv_count = n_tokens * kv_dim;
+
+    if (q_count > SIZE_MAX / sizeof(float) ||
+        kv_count > SIZE_MAX / sizeof(float))
+        return false;
+
+    bool success = false;
+
+    float *q = NULL;
+    float *k = NULL;
+    float *v = NULL;
+    float *scores = NULL;
+    float *attn_out = NULL;
+
+    // Q: [n_tokens, num_heads, head_dim]
+    // K: [n_tokens, num_kv_heads, head_dim]
+    // V: [n_tokens, num_kv_heads, head_dim]
+
+    q = malloc(q_count * sizeof(float));
+    k = malloc(kv_count * sizeof(float));
+    v = malloc(kv_count * sizeof(float));
+
+    // Reusable attention scores for one query token and head.
+    scores = malloc(n_tokens * sizeof(float));
+
+    // Concatenated attention output:
+    // [n_tokens, num_heads * head_dim]
+    attn_out = malloc(q_count * sizeof(float));
+
+    if (!q || !k || !v || !scores || !attn_out)
+        goto cleanup;
+
+    // --------------------------------------------------
+    // 1. Q, K, V projections
+    // --------------------------------------------------
+
+    if (!linear_q8_0(
+        &layer->attn_q,
+        input, q,
+        n_tokens, hidden_size, q_dim
+    )) goto cleanup;
+
+    if (!linear_q8_0(
+        &layer->attn_k,
+        input, k,
+        n_tokens, hidden_size, kv_dim
+    )) goto cleanup;
+
+    if (!linear_q8_0(
+        &layer->attn_v,
+        input, v,
+        n_tokens, hidden_size, kv_dim
+    )) goto cleanup;
+
+    // --------------------------------------------------
+    // 2. Normalize Q and K independently per head
+    // --------------------------------------------------
+
+    if (!rms_norm_heads_inplace(
+        &layer->attn_q_norm,
+        q, n_tokens, num_heads, head_dim,
+        config->rms_norm_eps
+    )) goto cleanup;
+
+    if (!rms_norm_heads_inplace(
+        &layer->attn_k_norm,
+        k, n_tokens, num_kv_heads, head_dim,
+        config->rms_norm_eps
+    )) goto cleanup;
+
+    // --------------------------------------------------
+    // 3. Apply RoPE to Q and K
+    // --------------------------------------------------
+
+    // Initial prefill starts at absolute position 0.
+
+    if (!rope_inplace(
+        q, n_tokens, num_heads, head_dim,
+        0, config->rope_theta
+    )) goto cleanup;
+
+    if (!rope_inplace(
+        k, n_tokens, num_kv_heads, head_dim,
+        0, config->rope_theta
+    )) goto cleanup;
+
+    // --------------------------------------------------
+    // 4. Scaled dot-product attention with GQA
+    // --------------------------------------------------
+
+    const float scale = 1.0f / sqrtf((float)head_dim);
+
+    // Loop over query tokens.
+    for (size_t t = 0; t < n_tokens; t++) {
+
+        // Each query head computes its own attention.
+        for (size_t h = 0; h < num_heads; h++) {
+
+            // GQA: multiple Q heads share one KV head.
+            const size_t kv_h = h / group_size;
+
+            // Q vector for token t, head h.
+            // Shape: [head_dim]
+            const float *q_head =
+                q + (t * num_heads + h) * head_dim;
+
+            // ------------------------------------------
+            // 4a. Calculate attention scores: QK^T
+            // ------------------------------------------
+
+            // Causal attention:
+            // Token t can attend only to tokens 0..t.
+            for (size_t j = 0; j <= t; j++) {
+
+                // K vector for token j, KV head kv_h.
+                const float *k_head =
+                    k + (j * num_kv_heads + kv_h) * head_dim;
+
+                float sum = 0.0f;
+
+                // Dot product of two head_dim vectors.
+                for (size_t d = 0; d < head_dim; d++) {
+                    sum += q_head[d] * k_head[d];
+                }
+
+                scores[j] = sum * scale;
+            }
+
+            // ------------------------------------------
+            // 4b. Softmax over allowed key tokens
+            // ------------------------------------------
+
+            softmax_inplace(scores, t + 1);
+
+            // ------------------------------------------
+            // 4c. Weighted sum of V vectors
+            // ------------------------------------------
+
+            // Output vector for token t, Q head h.
+            float *head_output =
+                attn_out + (t * num_heads + h) * head_dim;
+
+            for (size_t d = 0; d < head_dim; d++) {
+
+                float sum = 0.0f;
+
+                // Sum over all allowed value tokens.
+                for (size_t j = 0; j <= t; j++) {
+
+                    const float *v_head =
+                        v + (j * num_kv_heads + kv_h) * head_dim;
+
+                    sum += scores[j] * v_head[d];
+                }
+
+                head_output[d] = sum;
+            }
+        }
+    }
+
+    // --------------------------------------------------
+    // 5. Attention output projection
+    // --------------------------------------------------
+
+    // attn_out: [n_tokens, q_dim]
+    // output:   [n_tokens, hidden_size]
+
+    if (!linear_q8_0(
+        &layer->attn_output,
+        attn_out,
+        output,
+        n_tokens,
+        q_dim,
+        hidden_size
+    )) goto cleanup;
+
+    success = true;
+
+cleanup:
+    free(q);
+    free(k);
+    free(v);
+    free(scores);
+    free(attn_out);
+
+    return success;
 }
 
 /*
@@ -1288,6 +1971,8 @@ qwen3_forward()
     |
     └── lm_head()
 */
+
+// logits - n_tokens * model->config.vocab_size * sizeof(float)
 
 bool qwen3_forward(struct Qwen3Model* model, const uint32_t* token_ids, size_t n_tokens,
                    float* logits) {
@@ -1325,21 +2010,51 @@ bool qwen3_forward(struct Qwen3Model* model, const uint32_t* token_ids, size_t n
 
         struct Qwen3Layer* layer = &model->layers[i];
 
-        if (!rms_norm(&layer->attn_norm, hidden, normed,
-                      n_tokens, hidden_size, rms_norm_eps))
-            goto cleanup;
+            // 1. Attention normalization
+            if (!rms_norm(&layer->attn_norm, hidden, normed,
+                          n_tokens, hidden_size, rms_norm_eps))
+                goto cleanup;
 
-        if(!attention(layer, &model->config, normed, scratch, n_tokens))
-            goto cleanup;
+            // 2. Attention
+            if (!attention(layer, &model->config, normed, scratch, n_tokens))
+                goto cleanup;
 
-        // residual_add(hidden, scratch, num_values);
+            // 3. Attention residual
+            residual_add(hidden, scratch, num_values);
 
-        // mlp(...)
-        // residual connections
+            // 4. MLP normalization
+            if (!rms_norm(&layer->ffn_norm, hidden, normed,
+                          n_tokens, hidden_size, rms_norm_eps))
+                goto cleanup;
+
+            // 5. MLP
+            if (!mlp(layer, &model->config, normed, scratch, n_tokens))
+                goto cleanup;
+
+            // 6. MLP residual
+            residual_add(hidden, scratch, num_values);
+
     }
 
     // Final RMSNorm
-    // LM head
+    if (!rms_norm(
+        &model->output_norm,
+        hidden,
+        normed,
+        n_tokens,
+        hidden_size,
+        rms_norm_eps
+    )) goto cleanup;
+
+    // [n_tokens, hidden_size] -> [n_tokens, vocab_size]
+    if (!linear_q8_0(
+        &model->output,
+        normed,
+        logits,
+        n_tokens,
+        hidden_size,
+        model->config.vocab_size
+    )) goto cleanup;
 
     free(hidden);
     free(normed);
@@ -1370,125 +2085,118 @@ void destroy_model(struct Qwen3Model* model) {
     }
 }
 
+void destroy_tokenizer(struct Qwen3Tokenizer* tokenizer) {
+    if(!tokenizer) return;
+
+    for(uint64_t i = 0; i < tokenizer->vocab_size; i++)
+        free(tokenizer->vocab[i]);
+
+    for(uint64_t i = 0; i < tokenizer->merge_count; i++)
+        free(tokenizer->merges[i]);
+
+    free(tokenizer->vocab);
+    free(tokenizer->merges);
+    memset(tokenizer, 0, sizeof(*tokenizer));
+}
+
+struct Qwen3Model* prepare_model(const char* path,
+                                 struct Qwen3Tokenizer* tokenizer) {
+    if(!path || !tokenizer) return NULL;
+
+    memset(tokenizer, 0, sizeof(*tokenizer));
+
+    FILE* file = fopen(path, "rb");
+    if(!file) return NULL;
+
+    struct GGUFHeader header = {0};
+    struct Qwen3Config config = {0};
+    struct GGUFTensorInfo* infos = NULL;
+    struct Qwen3Model* model = NULL;
+
+    if(!read_gguf_header(file, &header) ||
+       !read_gguf_metadata(file, &header, &config, tokenizer) ||
+       !read_gguf_tensor_infos(file, &header, &infos))
+        goto cleanup;
+
+    long position = ftell(file);
+    if(position < 0) goto cleanup;
+
+    uint64_t offset = (uint64_t)position;
+    uint64_t alignment = 32;
+    uint64_t tensor_data_start =
+        offset + (alignment - (offset % alignment)) % alignment;
+
+    model = calloc(1, sizeof(*model));
+    if(!model) goto cleanup;
+
+    model->header = header;
+    model->config = config;
+
+    if(!qwen3_map_file(path, infos, tensor_data_start, model))
+        goto cleanup;
+
+    for(uint64_t i = 0; i < header.tensor_count; i++)
+        free(infos[i].name);
+    free(infos);
+    fclose(file);
+    return model;
+
+cleanup:
+    if(infos) {
+        for(uint64_t i = 0; i < header.tensor_count; i++)
+            free(infos[i].name);
+        free(infos);
+    }
+    fclose(file);
+    destroy_model(model);
+    free(model);
+    destroy_tokenizer(tokenizer);
+    return NULL;
+}
+
 int main(int argc, char** argv) {
+
     if(argc < 2) {
         fprintf(stderr, "Usage: %s model.gguf\n", argv[0]);
         return 1;
     }
 
-    FILE* file = fopen(argv[1], "rb");
-
-    if(!file) {
-        perror("fopen");
-        return 1;
-    }
-
     _Static_assert(sizeof(block_q8_0) == 34, "Invalid Q8_0 block size");
 
-    struct GGUFHeader header;
-
-    if(!read_gguf_header(file, &header)) {
-        fprintf(stderr, "Invalid GGUF header\n");
-        fclose(file);
-        return 1;
-    }
-
-    struct Qwen3Config config;
-    struct Qwen3Tokenizer tokenizer;
-
-    if(!read_gguf_metadata(file, &header, &config, &tokenizer)) {
-        fprintf(stderr, "Failed to parse GGUF metadata\n");
-        fclose(file);
-        return 1;
-    }
-
-    struct GGUFTensorInfo* infos = NULL;
-
-    if(!read_gguf_tensor_infos(file, &header, &infos)) {
-        fprintf(stderr, "Failed to parse tensor descriptors\n");
-        fclose(file);
-        return 1;
-    }
-
-    // INFO: GGUF normally aligns the beginning of the tensor-data section to a
-    // 32-byte boundary (unless metadata specifies another alignment).
-
-    // assume that the current offset just after reading the tensors desriptions
-    // is not aligned the gguf's 32 byte alignement
-
-    long position = ftell(file);
-
-    if(position < 0) {
-        perror("ftell");
-        // handle cleanup
-        return 1;
-    }
-
-    uint64_t alignment = 32;  // GGUF default
-    uint64_t offset = (uint64_t)position;
-
-    uint64_t tensor_data_start = offset + (alignment - (offset % alignment)) % alignment;
-
-    struct Qwen3Model* model = malloc(sizeof(struct Qwen3Model));
+    struct Qwen3Tokenizer tokenizer = {0};
+    struct Qwen3Model* model = prepare_model(argv[1], &tokenizer);
 
     if(!model) {
-        // TODO: lol handle allocation failure
-        return 1;
-    }
-
-    model->header = header;
-    model->config = config;
-
-    if(!qwen3_map_file(argv[1], infos, tensor_data_start, model)) {
-        fprintf(stderr, "Failed to mmap the model file\n");
-        free(infos);
-        free(model);
-        fclose(file);
+        fprintf(stderr, "Failed to prepare model\n");
         return 1;
     }
 
     printf("Loaded Qwen3 GGUF successfully: %u layers, %llu tensors, %u hidden size\n",
-           config.num_layers, (unsigned long long)header.tensor_count,
-           config.hidden_size);
+           model->config.num_layers, (unsigned long long)model->header.tensor_count,
+           model->config.hidden_size);
     printf(" Tokenizer vocab size: %llu\n", (unsigned long long)tokenizer.vocab_size);
     printf(" Tokenizer merge count: %llu\n", (unsigned long long)tokenizer.merge_count);
 
-    // make use of qwen3_tokenize here for an example string
-    const char* input_text = "Hello world! I'm learning C in 2026.";
-    size_t text_len = strlen(input_text);
-    struct ChunkList chunks = qwen2_pre_tokenize(input_text, strlen(input_text));
+    struct TokenIDs prompt_ids = {0};
 
-    struct TokenIDs token_ids = {0};
-    token_ids.items = malloc(text_len * sizeof(uint32_t));
-
-    if(!token_ids.items) {
-        fprintf(stderr, "Failed to allocate token IDs\n");
-        free(chunks.items);
+    if(!prepare_prompt(&tokenizer, "Hello!", &prompt_ids)) {
+        fprintf(stderr, "Failed to prepare prompt\n");
+        destroy_model(model);
+        free(model);
+        destroy_tokenizer(&tokenizer);
         return 1;
     }
 
-    if(!qwen3_tokenize(&tokenizer, &chunks, &token_ids, input_text)) {
-        fprintf(stderr, "Tokenization failed\n");
-        free(token_ids.items);
-        free(chunks.items);
-        return 1;
-    }
-
-    printf("Token IDs: ");
-    for(size_t i = 0; i < token_ids.count; i++) {
-        printf("%u ", token_ids.items[i]);
+    printf("Prepared %zu tokens: ", prompt_ids.count);
+    for(size_t i = 0; i < prompt_ids.count; i++) {
+        printf("%u ", prompt_ids.items[i]);
     }
     printf("\n");
 
-    // NOTE: free pointers
-    free(token_ids.items);
-    free(chunks.items);
+    free(prompt_ids.items);
 
-    for(uint64_t i = 0; i < header.tensor_count; i++) free(infos[i].name);
-
-    free(infos);
-    fclose(file);
     destroy_model(model);
     free(model);
+    destroy_tokenizer(&tokenizer);
     return 0;
 }
