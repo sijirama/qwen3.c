@@ -2154,6 +2154,195 @@ cleanup:
     return NULL;
 }
 
+bool qwen3_generate(
+    struct Qwen3Model *model,
+    struct Qwen3Tokenizer *tokenizer,
+    const char *prompt,
+    size_t max_new_tokens
+) {
+    if (!model || !tokenizer || !prompt || max_new_tokens == 0)
+        return false;
+
+    const size_t vocab_size = model->config.vocab_size;
+
+    if (vocab_size == 0 || vocab_size > UINT32_MAX ||
+        vocab_size > SIZE_MAX / sizeof(float))
+        return false;
+
+    bool success = false;
+
+    struct TokenIDs prompt_ids = {0};
+
+    uint32_t *tokens = NULL;
+    uint32_t *generated = NULL;
+    float *logits = NULL;
+    char *decoded = NULL;
+
+    size_t n_tokens = 0;
+    size_t generated_count = 0;
+
+    // ---------------------------------------------
+    // 1. Prepare and tokenize the chat prompt
+    // ---------------------------------------------
+
+    if (!prepare_prompt(tokenizer, prompt, &prompt_ids))
+        goto cleanup;
+
+    if (prompt_ids.count == 0)
+        goto cleanup;
+
+    // Room for the prompt + all generated tokens.
+    if (max_new_tokens > SIZE_MAX - prompt_ids.count)
+        goto cleanup;
+
+    size_t max_tokens = prompt_ids.count + max_new_tokens;
+
+    if (max_tokens > SIZE_MAX / sizeof(uint32_t))
+        goto cleanup;
+
+    tokens = malloc(max_tokens * sizeof(uint32_t));
+
+    generated = malloc(max_new_tokens * sizeof(uint32_t));
+
+    if (!tokens || !generated)
+        goto cleanup;
+
+    memcpy(
+        tokens,
+        prompt_ids.items,
+        prompt_ids.count * sizeof(uint32_t)
+    );
+
+    n_tokens = prompt_ids.count;
+
+    // ---------------------------------------------
+    // 2. Allocate logits
+    // ---------------------------------------------
+
+    // Our current forward pass returns logits for
+    // EVERY token, not just the final token.
+    //
+    // Shape: [n_tokens, vocab_size]
+    //
+    // Since n_tokens grows, allocate enough for
+    // the largest sequence we'll actually forward.
+
+    size_t max_forward_tokens = max_tokens - 1;
+
+    if (max_forward_tokens > SIZE_MAX / vocab_size)
+        goto cleanup;
+
+    size_t logits_count = max_forward_tokens * vocab_size;
+
+    if (logits_count > SIZE_MAX / sizeof(float))
+        goto cleanup;
+
+    logits = malloc(logits_count * sizeof(float));
+
+    if (!logits)
+        goto cleanup;
+
+    // ---------------------------------------------
+    // 3. Autoregressive generation loop
+    // ---------------------------------------------
+
+    for (size_t step = 0; step < max_new_tokens; step++) {
+
+        // Run the entire sequence through the model.
+        if (!qwen3_forward(model, tokens, n_tokens, logits))
+            goto cleanup;
+
+        // Only the final token's logits predict
+        // the next token.
+        const float *last_logits =
+            logits + (n_tokens - 1) * vocab_size;
+
+        // Greedy decoding: choose the highest logit.
+        uint32_t next_token = 0;
+
+        for (size_t i = 1; i < vocab_size; i++) {
+            if (last_logits[i] > last_logits[next_token]) {
+                next_token = (uint32_t)i;
+            }
+        }
+
+        // -----------------------------------------
+        // 4. Check stopping tokens
+        // -----------------------------------------
+
+        // Qwen3 assistant-turn ending token.
+        if (next_token == QWEN3_IM_END)
+            break;
+
+        // Qwen end-of-text token.
+        if (next_token == 151643)
+            break;
+
+        // -----------------------------------------
+        // 5. Append generated token
+        // -----------------------------------------
+
+        tokens[n_tokens++] = next_token;
+        generated[generated_count++] = next_token;
+    }
+
+    // ---------------------------------------------
+    // 6. Decode generated tokens
+    // ---------------------------------------------
+
+    // Allocate a conservative output buffer.
+    // Use the vocabulary piece lengths for a
+    // safe upper bound instead of assuming
+    // every token decodes to a fixed number of bytes.
+
+    size_t decoded_capacity = 1;
+
+    for (size_t i = 0; i < generated_count; i++) {
+        const char *piece = tokenizer->vocab[generated[i]];
+
+        if (!piece)
+            goto cleanup;
+
+        size_t len = strlen(piece);
+
+        if (len > SIZE_MAX - decoded_capacity)
+            goto cleanup;
+
+        decoded_capacity += len;
+    }
+
+    decoded = malloc(decoded_capacity);
+
+    if (!decoded)
+        goto cleanup;
+
+    if (!qwen3_decode(
+        tokenizer,
+        generated,
+        generated_count,
+        decoded,
+        decoded_capacity
+    )) goto cleanup;
+
+    // ---------------------------------------------
+    // 7. Print generated text
+    // ---------------------------------------------
+
+    printf("%s\n", decoded);
+
+    success = true;
+
+cleanup:
+    free(prompt_ids.items);
+    free(tokens);
+    free(generated);
+    free(logits);
+    free(decoded);
+
+    return success;
+}
+
+#ifndef QWEN3_TEST
 int main(int argc, char** argv) {
 
     if(argc < 2) {
@@ -2177,26 +2366,22 @@ int main(int argc, char** argv) {
     printf(" Tokenizer vocab size: %llu\n", (unsigned long long)tokenizer.vocab_size);
     printf(" Tokenizer merge count: %llu\n", (unsigned long long)tokenizer.merge_count);
 
-    struct TokenIDs prompt_ids = {0};
-
-    if(!prepare_prompt(&tokenizer, "Hello!", &prompt_ids)) {
-        fprintf(stderr, "Failed to prepare prompt\n");
+    if(!qwen3_generate(
+        model,
+        &tokenizer,
+        "Explain what a computer is in one sentence. /no_think",
+        16
+    )) {
+        fprintf(stderr, "Generation failed\n");
         destroy_model(model);
         free(model);
         destroy_tokenizer(&tokenizer);
         return 1;
     }
 
-    printf("Prepared %zu tokens: ", prompt_ids.count);
-    for(size_t i = 0; i < prompt_ids.count; i++) {
-        printf("%u ", prompt_ids.items[i]);
-    }
-    printf("\n");
-
-    free(prompt_ids.items);
-
     destroy_model(model);
     free(model);
     destroy_tokenizer(&tokenizer);
     return 0;
 }
+#endif
