@@ -4,3 +4,4 @@ qwen3
 test_qwen3
 models/
 test_qwen3
+benchmark_*

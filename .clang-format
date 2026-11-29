@@ -3,11 +3,14 @@ BasedOnStyle: Google
 IndentWidth: 4
 TabWidth: 4
 UseTab: Never
-ColumnLimit: 90
+ColumnLimit: 80
 BreakBeforeBraces: Attach
 SpaceBeforeParens: Never
-# AllowShortFunctionsOnASingleLine: Empty
-# AllowShortIfStatementsOnASingleLine: false
-# AllowShortLoopsOnASingleLine: false
+AllowShortFunctionsOnASingleLine: Empty
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+AllowShortBlocksOnASingleLine: false
+BinPackArguments: false
+BinPackParameters: false
+AllowAllArgumentsOnNextLine: false
 AlignAfterOpenBracket: true
-AlignFunctionDeclarations: true
