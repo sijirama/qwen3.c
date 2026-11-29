@@ -2240,10 +2240,18 @@ bool qwen3_forward(struct Qwen3Model* model,
         goto cleanup;
 
     // [n_tokens, hidden_size] -> [n_tokens, vocab_size]
+    // optimization: for both prefill and decode we only ever need the last
+    // token, so we're gonna index and get the hidden vector for the last token
+    // and pass that into this linear equation only, not only does this save our
+    // engine from not doing a ton much more of dot products (prefill), this
+    // also saves our memory we malloc to save this logit
+
+    const float* last_hidden = normed + (n_tokens - 1) * hidden_size;
+
     if(!linear_q8_0(&model->output,
-                    normed,
+                    last_hidden,
                     logits,
-                    n_tokens,
+                    1,
                     hidden_size,
                     model->config.vocab_size))
         goto cleanup;
@@ -2453,13 +2461,11 @@ bool qwen3_generate(struct Qwen3Model* model,
     if(prompt_ids.count > SIZE_MAX / vocab_size)
         goto cleanup;
 
-    size_t logits_count = prompt_ids.count * vocab_size;
+    size_t logits_count = vocab_size;
 
-    if(logits_count > SIZE_MAX / sizeof(float))
-        goto cleanup;
+    // // for prefill we need to save every tokens logits, but we actually only
+    // // take the last one
 
-    // for prefill we need to save every tokens logits, but we actually only
-    // take the last one
     logits = malloc(logits_count * sizeof(float));
 
     if(!logits)
@@ -2476,8 +2482,6 @@ bool qwen3_generate(struct Qwen3Model* model,
                       logits))
         goto cleanup;
 
-    const float* last_logits = logits + (prompt_ids.count - 1) * vocab_size;
-
     // ---------------------------------------------
     // 6. Autoregressive decoding
     // ---------------------------------------------
@@ -2487,7 +2491,7 @@ bool qwen3_generate(struct Qwen3Model* model,
 
         // Greedy sampling. - it takes the largest prob
         for(size_t i = 1; i < vocab_size; i++) {
-            if(last_logits[i] > last_logits[next_token]) {
+            if(logits[i] > logits[next_token]) {
                 next_token = (uint32_t)i;
             }
         }
@@ -2514,8 +2518,6 @@ bool qwen3_generate(struct Qwen3Model* model,
 
         // Only one token was processed, so its
         // logits begin at offset zero.
-
-        last_logits = logits;
     }
 
     // ---------------------------------------------
