@@ -189,3 +189,96 @@ process completion, but it does not establish numerical equivalence of the
 three implementations. A future correctness harness should capture the
 prefill and decode logits and generated token IDs before any further
 optimization work.
+
+## Controlled KV versus logits-optimization investigation
+
+The original concurrent benchmark showed a 29.1% lower median decode time for
+KV + logits optimization at 16 tokens:
+
+| Implementation | Original median decode time |
+| --- | ---: |
+| KV cache | 89.5707 s |
+| KV + logits optimization | 63.4999 s |
+
+That result was unexpected because both revisions call the forward pass with
+`n_tokens == 1` during decoding, and both therefore perform the same output
+projection:
+
+```text
+[1, 1024] × [1024, 151936]
+```
+
+The source diff between commits `7eb7daa` and `97e2fea` confirmed that the
+logits optimization changes only the output projection and logits buffer:
+
+- KV cache revision: prefill projects all prompt rows and allocates a
+  prompt-sized logits buffer.
+- Optimized revision: prefill projects only the final prompt row and allocates
+  one vocabulary row.
+- Decode: both revisions project exactly one row and execute the same
+  attention, MLP, KV-cache, and sampling code.
+
+### Controlled methodology
+
+To isolate the discrepancy, temporary instrumentation was applied in detached
+worktrees only. The instrumentation measured independently:
+
+- prefill forward time;
+- cumulative decode forward time, timing only each `qwen3_forward()` call;
+- total decode-loop time, including greedy sampling;
+- total generation time.
+
+The KV and optimized processes were run serially and interleaved for each
+repeat and token length, rather than launching four competing processes at
+once. The same model, prompt, compiler flags, and token limits were used.
+There were 24 successful controlled runs: 2 implementations × 4 lengths × 3
+repeats. The raw controlled logs are in `benchmarks/raw/controlled/`.
+
+### Controlled median results
+
+| Tokens | Implementation | Prefill | Decode forward | Decode loop | Total generation |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 2 | KV cache | 75.8636 s | 3.5273 s | 3.5276 s | 79.370 s |
+| 2 | KV + logits optimization | 55.9844 s | 3.5980 s | 3.5983 s | 59.592 s |
+| 4 | KV cache | 74.7985 s | 11.6024 s | 11.6029 s | 86.238 s |
+| 4 | KV + logits optimization | 58.4038 s | 14.3102 s | 14.3120 s | 72.989 s |
+| 8 | KV cache | 73.2592 s | 25.2651 s | 25.2662 s | 97.295 s |
+| 8 | KV + logits optimization | 59.1077 s | 24.0342 s | 24.0356 s | 85.674 s |
+| 16 | KV cache | 73.3840 s | 52.1677 s | 52.1700 s | 125.561 s |
+| 16 | KV + logits optimization | 55.9769 s | 55.0679 s | 55.0703 s | 111.704 s |
+
+The controlled decode-forward comparison is not a consistent optimization:
+
+| Tokens | KV decode forward | Optimized decode forward | Optimized change |
+| ---: | ---: | ---: | ---: |
+| 2 | 3.5273 s | 3.5980 s | 2.0% slower |
+| 4 | 11.6024 s | 14.3102 s | 23.3% slower |
+| 8 | 25.2651 s | 24.0342 s | 4.9% faster |
+| 16 | 52.1677 s | 55.0679 s | 5.6% slower |
+
+The decode-loop measurements track the decode-forward measurements within a
+few milliseconds, so greedy sampling is not hiding a large difference. The
+optimized revision is faster overall because its prefill is substantially
+faster, not because its decode forward is faster.
+
+### Finding
+
+The earlier 29.1% decode improvement was a benchmark artifact or secondary
+runtime effect, not a reduction in decode computation. The likely contributors
+were:
+
+- the earlier benchmark launched four workloads concurrently;
+- each implementation's workloads had different runtimes and therefore
+  different scheduling and contention patterns;
+- the two batches ran at different times, allowing CPU frequency, thermal,
+  memory-pressure, and page-cache state to differ;
+- the larger KV-version logits allocation could affect allocator and memory
+  behavior, although it is not read as a full matrix during decode.
+
+The controlled measurements support the source-level expectation: the logits
+optimization materially improves prefill, while decode performance remains
+within normal run-to-run variability and has no systematic improvement.
+
+The temporary instrumentation and detached worktrees used for this
+investigation were removed after the controlled run. Only this report and the
+controlled raw logs remain in the repository.
