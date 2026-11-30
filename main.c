@@ -3,6 +3,7 @@
 #define PCRE2_CODE_UNIT_WIDTH 8
 
 #include <inttypes.h>
+#include <immintrin.h>
 #include <locale.h>
 #include <math.h>
 #include <pcre2.h>
@@ -1764,12 +1765,18 @@ static inline float get_q8_0_weight(const block_q8_0* blocks,
     return scale * (float)block->qs[offset];
 }
 
-bool linear_q8_0(const struct Tensor* weight,
-                 const float* input,
-                 float* output,
-                 size_t n_tokens,
-                 size_t in_features,
-                 size_t out_features) {
+bool linear_q8_0_scalar(const struct Tensor* weight,
+                        const float* input,
+                        float* output,
+                        size_t n_tokens,
+                        size_t in_features,
+                        size_t out_features) {
+    if(!weight || !weight->data || !input || !output)
+        return false;
+
+    if(in_features == 0 || in_features % 32 != 0)
+        return false;
+
     const block_q8_0* blocks = (const block_q8_0*)weight->data;
     size_t blocks_per_row = in_features / 32;
 
@@ -1789,6 +1796,122 @@ bool linear_q8_0(const struct Tensor* weight,
     }
 
     return true;
+}
+
+#if defined(__AVX2__) && defined(__FMA__)
+static inline float horizontal_sum_avx2(__m256 value) {
+    __m128 low = _mm256_castps256_ps128(value);
+    __m128 high = _mm256_extractf128_ps(value, 1);
+
+    __m128 sum = _mm_add_ps(low, high);
+
+    sum = _mm_hadd_ps(sum, sum);
+    sum = _mm_hadd_ps(sum, sum);
+
+    return _mm_cvtss_f32(sum);
+}
+
+static inline float dot_q8_0_avx2(const float* input,
+                                   const block_q8_0* blocks,
+                                   size_t blocks_per_row) {
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    __m256 acc2 = _mm256_setzero_ps();
+    __m256 acc3 = _mm256_setzero_ps();
+
+    for(size_t b = 0; b < blocks_per_row; b++) {
+        const block_q8_0* block = &blocks[b];
+        const float* x = input + b * 32;
+
+        float scale = fp16_to_fp32(block->scale);
+        __m256 scale_vec = _mm256_set1_ps(scale);
+
+        __m256i q = _mm256_loadu_si256((const __m256i*)block->qs);
+
+        __m128i q_low = _mm256_castsi256_si128(q);
+        __m128i q_high = _mm256_extracti128_si256(q, 1);
+
+        __m256 w0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q_low));
+        __m256 w1 = _mm256_cvtepi32_ps(
+            _mm256_cvtepi8_epi32(_mm_srli_si128(q_low, 8)));
+        __m256 w2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q_high));
+        __m256 w3 = _mm256_cvtepi32_ps(
+            _mm256_cvtepi8_epi32(_mm_srli_si128(q_high, 8)));
+
+        w0 = _mm256_mul_ps(w0, scale_vec);
+        w1 = _mm256_mul_ps(w1, scale_vec);
+        w2 = _mm256_mul_ps(w2, scale_vec);
+        w3 = _mm256_mul_ps(w3, scale_vec);
+
+        __m256 x0 = _mm256_loadu_ps(x);
+        __m256 x1 = _mm256_loadu_ps(x + 8);
+        __m256 x2 = _mm256_loadu_ps(x + 16);
+        __m256 x3 = _mm256_loadu_ps(x + 24);
+
+        acc0 = _mm256_fmadd_ps(x0, w0, acc0);
+        acc1 = _mm256_fmadd_ps(x1, w1, acc1);
+        acc2 = _mm256_fmadd_ps(x2, w2, acc2);
+        acc3 = _mm256_fmadd_ps(x3, w3, acc3);
+    }
+
+    __m256 sum01 = _mm256_add_ps(acc0, acc1);
+    __m256 sum23 = _mm256_add_ps(acc2, acc3);
+    __m256 sum = _mm256_add_ps(sum01, sum23);
+
+    return horizontal_sum_avx2(sum);
+}
+
+static bool linear_q8_0_avx2(const struct Tensor* weight,
+                             const float* input,
+                             float* output,
+                             size_t n_tokens,
+                             size_t in_features,
+                             size_t out_features) {
+    if(!weight || !weight->data || !input || !output)
+        return false;
+
+    if(in_features == 0 || in_features % 32 != 0)
+        return false;
+
+    const block_q8_0* blocks = (const block_q8_0*)weight->data;
+    const size_t blocks_per_row = in_features / 32;
+
+    for(size_t t = 0; t < n_tokens; t++) {
+        const float* x = input + t * in_features;
+
+        for(size_t o = 0; o < out_features; o++) {
+            const block_q8_0* row = blocks + o * blocks_per_row;
+
+            output[t * out_features + o] =
+                dot_q8_0_avx2(x, row, blocks_per_row);
+        }
+    }
+
+    return true;
+}
+#endif
+
+bool linear_q8_0(const struct Tensor* weight,
+                 const float* input,
+                 float* output,
+                 size_t n_tokens,
+                 size_t in_features,
+                 size_t out_features) {
+#if defined(__AVX2__) && defined(__FMA__)
+    return linear_q8_0_avx2(weight,
+                            input,
+                            output,
+                            n_tokens,
+                            in_features,
+                            out_features);
+#else
+    return linear_q8_0_scalar(weight,
+                              input,
+                              output,
+                              n_tokens,
+                              in_features,
+                              out_features);
+#endif
 }
 
 // Q=XW_Q+b_Q
