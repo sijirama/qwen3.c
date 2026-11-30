@@ -6,6 +6,9 @@
 #include <immintrin.h>
 #include <locale.h>
 #include <math.h>
+#if defined(_OPENMP)
+#include <omp.h>
+#endif
 #include <pcre2.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -1876,6 +1879,7 @@ static bool linear_q8_0_avx2(const struct Tensor* weight,
     const block_q8_0* blocks = (const block_q8_0*)weight->data;
     const size_t blocks_per_row = in_features / 32;
 
+#pragma omp parallel for collapse(2) schedule(static)
     for(size_t t = 0; t < n_tokens; t++) {
         const float* x = input + t * in_features;
 
