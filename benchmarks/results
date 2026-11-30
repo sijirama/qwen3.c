@@ -1,0 +1,191 @@
+# Qwen3 Inference Benchmark Results
+
+Date: 2026-11-30
+
+## Executive summary
+
+This benchmark compared three revisions of the Qwen3-0.6B C inference engine:
+
+1. Baseline without a KV cache.
+2. KV-cache implementation.
+3. KV-cache implementation with final-token-only logits allocation/computation.
+
+All 36 benchmark processes completed successfully: 3 implementations × 4
+generation lengths × 3 repeats. The KV cache produced the largest improvement
+by removing repeated computation for previously processed tokens. The logits
+optimization produced an additional improvement by avoiding a full sequence
+logits buffer and computing only the final token's logits.
+
+At 16 generated tokens, median process wall time was:
+
+| Implementation | Wall time | Improvement from previous version |
+| --- | ---: | ---: |
+| Baseline | 2,132.70 s | — |
+| KV cache | 286.67 s | 86.6% faster than baseline |
+| KV cache + logits optimization | 154.32 s | 46.2% faster than KV cache |
+
+The combined improvement at 16 tokens was 92.8% relative to the baseline.
+
+## Revisions and test artifact
+
+| Implementation | Commit |
+| --- | --- |
+| Baseline, no KV cache | `8c246c4` |
+| KV cache | `7eb7daa` |
+| KV cache + logits optimization | `97e2fea` |
+
+Model:
+
+`models/Qwen3-0.6B-Q8_0.gguf`
+
+Prompt:
+
+`Explain what a computer is in one sentence. /no_think`
+
+The prompt tokenized to 21 tokens. Generation limits were 2, 4, 8, and 16
+tokens. Each limit was run three times. The four workloads for each repeat
+were launched as separate processes concurrently, and the next repeat began
+after all four processes in the previous repeat completed.
+
+Raw logs are stored in `benchmarks/raw/`. The reproduction notes and process
+layout are in `benchmarks/README.md` and `benchmarks/run_benchmarks.sh`.
+
+## Build configuration
+
+Each detached worktree was built with:
+
+```sh
+clang -std=c11 -Wall -Wextra -Wpedantic -g -lpcre2-8 -lm
+```
+
+All three builds completed successfully. No compiler or linker failure was
+reported. The benchmark did not add SIMD, activation quantization,
+multithreading, KV-cache optimizations beyond the selected revision, or other
+unrelated changes.
+
+## Median timing results
+
+Times are medians of three runs. `Prefill` is the initial forward pass over
+the 21-token prompt. In this instrumentation, TTFT is equal to the measured
+prefill forward time. `Decode` measures the subsequent forward passes. The
+first generated token comes from the prefill forward, so decode throughput is
+calculated using `generated_tokens - 1`.
+
+### 2 generated tokens
+
+| Metric | Baseline | KV cache | KV + logits optimization |
+| --- | ---: | ---: | ---: |
+| Model load | 0.0548 s | 0.0352 s | 0.0300 s |
+| Prefill / TTFT | 218.3742 s | 186.7286 s | 95.7703 s |
+| Prefill throughput | 0.0962 tok/s | 0.1125 tok/s | 0.2193 tok/s |
+| Decode time | 174.4701 s | 6.3668 s | 4.4917 s |
+| Decode throughput | 0.0057 tok/s | 0.1571 tok/s | 0.2226 tok/s |
+| Average decode token time | 174.4701 s | 6.3668 s | 4.4917 s |
+| Process wall time | 392.94 s | 194.46 s | 100.31 s |
+| Peak RSS | 646,232 KB | 650,628 KB | 638,752 KB |
+
+### 4 generated tokens
+
+| Metric | Baseline | KV cache | KV + logits optimization |
+| --- | ---: | ---: | ---: |
+| Model load | 0.0567 s | 0.0421 s | 0.0287 s |
+| Prefill / TTFT | 130.3733 s | 179.5260 s | 128.3114 s |
+| Prefill throughput | 0.1611 tok/s | 0.1169 tok/s | 0.1637 tok/s |
+| Decode time | 591.5161 s | 21.1042 s | 15.3805 s |
+| Decode throughput | 0.0051 tok/s | 0.1422 tok/s | 0.1951 tok/s |
+| Average decode token time | 197.1720 s | 7.0347 s | 5.1268 s |
+| Process wall time | 691.01 s | 217.99 s | 139.74 s |
+| Peak RSS | 646,764 KB | 650,816 KB | 639,008 KB |
+
+### 8 generated tokens
+
+| Metric | Baseline | KV cache | KV + logits optimization |
+| --- | ---: | ---: | ---: |
+| Model load | 0.0623 s | 0.0429 s | 0.0300 s |
+| Prefill / TTFT | 121.4369 s | 191.4603 s | 111.9544 s |
+| Prefill throughput | 0.1729 tok/s | 0.1097 tok/s | 0.1876 tok/s |
+| Decode time | 904.9187 s | 46.4778 s | 30.2989 s |
+| Decode throughput | 0.0077 tok/s | 0.1506 tok/s | 0.2310 tok/s |
+| Average decode token time | 129.2741 s | 6.6397 s | 4.3284 s |
+| Process wall time | 1,026.55 s | 233.75 s | 142.30 s |
+| Peak RSS | 646,960 KB | 652,080 KB | 640,244 KB |
+
+### 16 generated tokens
+
+| Metric | Baseline | KV cache | KV + logits optimization |
+| --- | ---: | ---: | ---: |
+| Model load | 0.0714 s | 0.0429 s | 0.0279 s |
+| Prefill / TTFT | 124.1459 s | 182.2541 s | 90.7288 s |
+| Prefill throughput | 0.1692 tok/s | 0.1152 tok/s | 0.2315 tok/s |
+| Decode time | 2,025.4669 s | 89.5707 s | 63.4999 s |
+| Decode throughput | 0.0074 tok/s | 0.1675 tok/s | 0.2362 tok/s |
+| Average decode token time | 135.0311 s | 5.9714 s | 4.2333 s |
+| Process wall time | 2,132.70 s | 286.67 s | 154.32 s |
+| Peak RSS | 646,976 KB | 653,960 KB | 642,000 KB |
+
+## Allocated buffers
+
+These are allocated sizes, not resident memory measurements.
+
+| Generated tokens | Baseline logits | KV logits | Optimized logits | KV cache |
+| ---: | ---: | ---: | ---: | ---: |
+| 2 | 13,370,368 B | 12,762,624 B | 607,744 B | 5,046,272 B |
+| 4 | 14,585,856 B | 12,762,624 B | 607,744 B | 5,505,024 B |
+| 8 | 17,016,832 B | 12,762,624 B | 607,744 B | 6,422,528 B |
+| 16 | 21,878,784 B | 12,762,624 B | 607,744 B | 8,257,536 B |
+
+The optimized logits buffer is 607,744 bytes, corresponding to one vocabulary
+row of 151,936 FP32 values. The baseline logits allocation grows with the
+number of forward positions. The KV-cache allocation grows with the required
+sequence capacity and is separate from peak RSS.
+
+## Speedup comparison
+
+Percentages below are reductions in median process wall time, prefill time,
+or decode time. Positive values mean the later implementation is faster.
+
+| Tokens | Baseline → KV wall | KV → optimized wall | Baseline → optimized wall |
+| ---: | ---: | ---: | ---: |
+| 2 | 50.5% | 48.4% | 74.5% |
+| 4 | 68.5% | 35.9% | 79.8% |
+| 8 | 77.2% | 39.1% | 86.1% |
+| 16 | 86.6% | 46.2% | 92.8% |
+
+| Tokens | Baseline → KV decode | KV → optimized decode | Baseline → optimized decode |
+| ---: | ---: | ---: | ---: |
+| 2 | 96.4% | 29.5% | 97.4% |
+| 4 | 96.4% | 27.1% | 97.4% |
+| 8 | 94.9% | 34.8% | 96.7% |
+| 16 | 95.6% | 29.1% | 96.9% |
+
+The baseline-to-KV improvement is primarily visible in decoding, where the
+uncached implementation repeatedly recomputes the complete prefix. The
+logits optimization reduces both the prefill and decode workload by avoiding
+unneeded logits for earlier positions.
+
+## Validation status
+
+Completed:
+
+- All 36 processes returned exit status 0.
+- All requested generation lengths produced the requested token count.
+- All three revisions built with the same compiler flags.
+- Model loading, prompt tokenization, prefill, decode, allocation sizes, wall
+  time, and peak RSS were recorded.
+- No error, NaN, infinity, sanitizer, segmentation-fault, or invalid-memory
+  diagnostic appeared in the captured logs.
+
+Not completed by this timing run:
+
+- Per-token ID capture and direct token-ID comparison.
+- Full-logit comparison with maximum absolute error, mean absolute error,
+  RMSE, and relative error.
+- Intermediate activation comparison between revisions.
+- ASan and UBSan benchmark runs.
+- Independent reference comparison against llama.cpp.
+
+Therefore, this report establishes the performance differences and successful
+process completion, but it does not establish numerical equivalence of the
+three implementations. A future correctness harness should capture the
+prefill and decode logits and generated token IDs before any further
+optimization work.

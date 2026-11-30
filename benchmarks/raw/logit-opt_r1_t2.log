@@ -1,0 +1,39 @@
+Model load seconds: 0.029967
+Prompt tokens: 21
+Logits allocation bytes: 607744
+KV cache allocation bytes: 5046272
+Prefill seconds: 95.770288
+TTFT seconds: 95.770288
+Decode seconds: 4.491668
+Generated tokens: 2
+Generation time: 100.273 seconds (2 new tokens)
+tokenizer.ggml.pre: qwen2
+Loaded Qwen3 GGUF successfully: 28 layers, 310 tensors, 1024 hidden size
+ Tokenizer vocab size: 151936
+ Tokenizer merge count: 151387
+<think>
+
+
+	Command being timed: "/tmp/qwen3-bench-logit-opt/qwen3 /home/sijirama/Desktop/me/coder/qwen3/models/Qwen3-0.6B-Q8_0.gguf -tokens 2"
+	User time (seconds): 100.18
+	System time (seconds): 0.09
+	Percent of CPU this job got: 99%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 1:40.31
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 638768
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 1
+	Minor (reclaiming a frame) page faults: 13208
+	Voluntary context switches: 5
+	Involuntary context switches: 1647
+	Swaps: 0
+	File system inputs: 56
+	File system outputs: 16
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0
