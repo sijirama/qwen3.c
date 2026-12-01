@@ -33,6 +33,46 @@ The controlled KV-versus-logits investigation is recorded in
 that the logits optimization improves prefill but does not provide a
 consistent decode-forward speedup.
 
+## SIMD and SIMD+OpenMP benchmark
+
+This entry used the same model, prompt, token lengths, three repeats, and
+compiler baseline. The reference revision is `main` at `a445eaf`; SIMD is
+`4d739ee`; and SIMD+OpenMP is `690efc1`. SIMD used `-mavx2 -mfma`. OpenMP
+used `-mavx2 -mfma -fopenmp` with 1, 4, and 8 threads. The scalar fallback
+is named `linear_q8_0_scalar`.
+
+Median process wall times, in seconds:
+
+| Implementation | Commit | 2 tokens | 4 tokens | 8 tokens | 16 tokens |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Main, scalar reference | `a445eaf` | 57.395 | 64.981 | 81.817 | 105.006 |
+| SIMD, 1 thread | `4d739ee` | 8.890 | 10.132 | 12.436 | 17.828 |
+| SIMD+OpenMP, 1 thread | `690efc1` | 9.376 | 10.133 | 15.324 | 18.506 |
+| SIMD+OpenMP, 4 threads | `690efc1` | 5.096 | 5.887 | 8.455 | 9.941 |
+| SIMD+OpenMP, 8 threads | `690efc1` | 3.541 | 4.246 | 5.706 | 8.727 |
+
+Median prefill/decode-forward timings, in seconds:
+
+| Implementation | 2 pre / dec | 4 pre / dec | 8 pre / dec | 16 pre / dec |
+| --- | ---: | ---: | ---: | ---: |
+| Main, scalar reference | 53.958 / 3.427 | 54.605 / 10.364 | 54.782 / 25.920 | 52.511 / 52.476 |
+| SIMD, 1 thread | 8.322 / 0.561 | 8.425 / 1.678 | 8.582 / 3.844 | 8.843 / 8.973 |
+| OpenMP, 4 threads | 4.745 / 0.334 | 4.885 / 0.991 | 6.081 / 2.365 | 4.836 / 5.367 |
+| OpenMP, 8 threads | 3.272 / 0.243 | 3.504 / 0.759 | 3.446 / 1.842 | 3.357 / 3.896 |
+
+Relative to scalar `main`, SIMD reduced total wall time by 84.5%, 84.4%,
+84.8%, and 83.0% for 2, 4, 8, and 16 generated tokens respectively. The
+8-thread OpenMP build reduced it by 93.8%, 93.5%, 93.0%, and 91.7%. Relative
+to 1-thread SIMD, 4-thread OpenMP was 1.74x, 1.72x, 1.47x, and 1.79x
+faster; 8-thread OpenMP was 2.51x, 2.39x, 2.18x, and 2.04x faster.
+
+The logits allocation was 607,744 bytes in every run. Peak RSS medians were
+approximately 639 MiB for scalar/SIMD and 641--644 MiB for OpenMP. All 60
+processes exited successfully, with no NaN, infinity, sanitizer, or crash
+markers in the captured output. Raw logs are in [`raw/simd/`](raw/simd/).
+These runs validate performance and process health only; they do not replace
+numerical equivalence testing against the scalar implementation.
+
 ## Future entries
 
 New optimization branches should append a row or section here containing:
