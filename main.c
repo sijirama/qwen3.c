@@ -2,8 +2,8 @@
 #define _POSIX_C_SOURCE 200809L
 #define PCRE2_CODE_UNIT_WIDTH 8
 
-#include <inttypes.h>
 #include <immintrin.h>
+#include <inttypes.h>
 #include <locale.h>
 #include <math.h>
 #if defined(_OPENMP)
@@ -1815,8 +1815,8 @@ static inline float horizontal_sum_avx2(__m256 value) {
 }
 
 static inline float dot_q8_0_avx2(const float* input,
-                                   const block_q8_0* blocks,
-                                   size_t blocks_per_row) {
+                                  const block_q8_0* blocks,
+                                  size_t blocks_per_row) {
     __m256 acc0 = _mm256_setzero_ps();
     __m256 acc1 = _mm256_setzero_ps();
     __m256 acc2 = _mm256_setzero_ps();
@@ -1835,11 +1835,11 @@ static inline float dot_q8_0_avx2(const float* input,
         __m128i q_high = _mm256_extracti128_si256(q, 1);
 
         __m256 w0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q_low));
-        __m256 w1 = _mm256_cvtepi32_ps(
-            _mm256_cvtepi8_epi32(_mm_srli_si128(q_low, 8)));
+        __m256 w1 =
+            _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q_low, 8)));
         __m256 w2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q_high));
-        __m256 w3 = _mm256_cvtepi32_ps(
-            _mm256_cvtepi8_epi32(_mm_srli_si128(q_high, 8)));
+        __m256 w3 =
+            _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q_high, 8)));
 
         w0 = _mm256_mul_ps(w0, scale_vec);
         w1 = _mm256_mul_ps(w1, scale_vec);
@@ -2023,6 +2023,106 @@ cleanup:
     return success;
 }
 
+#if defined(__AVX2__) && defined(__FMA__)
+
+static inline float attention_dot_qk_avx2(const float* q,
+                                          const float* k,
+                                          size_t head_dim) {
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    __m256 acc2 = _mm256_setzero_ps();
+    __m256 acc3 = _mm256_setzero_ps();
+
+    size_t d = 0;
+
+    for(; d + 32 <= head_dim; d += 32) {
+        __m256 q0 = _mm256_loadu_ps(q + d);
+        __m256 q1 = _mm256_loadu_ps(q + d + 8);
+        __m256 q2 = _mm256_loadu_ps(q + d + 16);
+        __m256 q3 = _mm256_loadu_ps(q + d + 24);
+
+        __m256 k0 = _mm256_loadu_ps(k + d);
+        __m256 k1 = _mm256_loadu_ps(k + d + 8);
+        __m256 k2 = _mm256_loadu_ps(k + d + 16);
+        __m256 k3 = _mm256_loadu_ps(k + d + 24);
+
+        acc0 = _mm256_fmadd_ps(q0, k0, acc0);
+        acc1 = _mm256_fmadd_ps(q1, k1, acc1);
+        acc2 = _mm256_fmadd_ps(q2, k2, acc2);
+        acc3 = _mm256_fmadd_ps(q3, k3, acc3);
+    }
+
+    // Remaining complete vectors.
+    for(; d + 8 <= head_dim; d += 8) {
+        __m256 qv = _mm256_loadu_ps(q + d);
+        __m256 kv = _mm256_loadu_ps(k + d);
+
+        acc0 = _mm256_fmadd_ps(qv, kv, acc0);
+    }
+
+    // Combine accumulators.
+    __m256 acc =
+        _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
+
+    // Horizontal reduction.
+    __m128 lo = _mm256_castps256_ps128(acc);
+    __m128 hi = _mm256_extractf128_ps(acc, 1);
+
+    __m128 sum128 = _mm_add_ps(lo, hi);
+
+    sum128 = _mm_hadd_ps(sum128, sum128);
+    sum128 = _mm_hadd_ps(sum128, sum128);
+
+    float sum = _mm_cvtss_f32(sum128);
+
+    // Scalar remainder.
+    for(; d < head_dim; d++) {
+        sum += q[d] * k[d];
+    }
+
+    return sum;
+}
+
+static inline void attention_weighted_v_avx2(const float* values,
+                                             const float* scores,
+                                             float* output,
+                                             size_t seq_len,
+                                             size_t num_kv_heads,
+                                             size_t kv_h,
+                                             size_t head_dim) {
+    const size_t kv_stride = num_kv_heads * head_dim;
+
+    // Initialize output accumulators.
+    for(size_t d = 0; d < head_dim; d++) {
+        output[d] = 0.0f;
+    }
+
+    for(size_t j = 0; j < seq_len; j++) {
+        const float* v_head = values + j * kv_stride + kv_h * head_dim;
+
+        // Broadcast one attention score into eight lanes.
+        __m256 score_vec = _mm256_set1_ps(scores[j]);
+
+        size_t d = 0;
+
+        for(; d + 8 <= head_dim; d += 8) {
+            __m256 v = _mm256_loadu_ps(v_head + d);
+
+            __m256 acc = _mm256_loadu_ps(output + d);
+
+            acc = _mm256_fmadd_ps(score_vec, v, acc);
+
+            _mm256_storeu_ps(output + d, acc);
+        }
+
+        // Handle dimensions not divisible by eight.
+        for(; d < head_dim; d++) {
+            output[d] += scores[j] * v_head[d];
+        }
+    }
+}
+#endif
+
 bool attention(const struct Qwen3Layer* layer,
                const struct Qwen3Config* config,
                KVCache* caches,
@@ -2180,17 +2280,35 @@ bool attention(const struct Qwen3Layer* layer,
             // Causal attention:
             // Token t can attend only to tokens 0..t.
 
+            // by now we only have our Q head for the t token,
+            // we will get the K head in the loop
+            // according to metadata, this should be aroun 128 floats each
+
+            // this loops through all the tokens in the cache and the current
+            // tokens we're gotten to the in the input seq
+
             for(size_t j = 0; j <= t + past_len; j++) {
                 // K vector for token j, KV head kv_h.
+
+                // siji remember causal attention in MHA runs attention but only
+                // within the head, this access the head we wanna compute
+                // because we've appended it to cache by now so we can prep for
+                // the dot product
+
                 const float* k_head =
                     cache->keys + (j * num_kv_heads + kv_h) * head_dim;
 
+                // Dot product of two head_dim vectors.
+
                 float sum = 0.0f;
 
-                // Dot product of two head_dim vectors.
+#if defined(__AVX2__) && defined(__FMA__)
+                sum = attention_dot_qk_avx2(q_head, k_head, head_dim);
+#else
                 for(size_t d = 0; d < head_dim; d++) {
                     sum += q_head[d] * k_head[d];
                 }
+#endif
 
                 scores[j] = sum * scale;
             }
@@ -2208,19 +2326,35 @@ bool attention(const struct Qwen3Layer* layer,
             // Output vector for token t, Q head h.
             float* head_output = attn_out + (t * num_heads + h) * head_dim;
 
+#if defined(__AVX2__) && defined(__FMA__)
+            attention_weighted_v_avx2(cache->values,
+                                      scores,
+                                      head_output,
+                                      past_len + t + 1,
+                                      num_kv_heads,
+                                      kv_h,
+                                      head_dim);
+#else
+            // Initialize partial output sums.
             for(size_t d = 0; d < head_dim; d++) {
-                float sum = 0.0f;
-
-                // Sum over all allowed value tokens.
-                for(size_t j = 0; j <= past_len + t; j++) {
-                    const float* v_head =
-                        cache->values + (j * num_kv_heads + kv_h) * head_dim;
-
-                    sum += scores[j] * v_head[d];
-                }
-
-                head_output[d] = sum;
+                head_output[d] = 0.0f;
             }
+
+            // loop through each token
+            // for one token_score, perform a weighed dotp with every dim in
+            // it's v_head and add it to the head_output lane
+
+            for(size_t j = 0; j <= past_len + t; j++) {
+                const float* v_head =
+                    cache->values + (j * num_kv_heads + kv_h) * head_dim;
+
+                const float score = scores[j];
+
+                for(size_t d = 0; d < head_dim; d++) {
+                    head_output[d] += score * v_head[d];
+                }
+            }
+#endif
         }
     }
 
