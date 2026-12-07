@@ -164,6 +164,38 @@ attention-V run for the tested prompt. The QK+V ASan/UBSan two-token smoke
 run completed without diagnostics. Raw logs are in
 [`raw/attention-qk/`](raw/attention-qk/).
 
+## Attention stage breakdown
+
+The current QK+V working-tree implementation was instrumented temporarily at
+8 OpenMP threads. Timings include all 28 transformer layers, the 21-token
+prefill, and all decode forwards for each workload. Each workload was run
+three times; values below are medians. QKV includes the Q, K, and V linear
+projections. QK, softmax, weighted V, and output projection measure the
+corresponding attention stages only.
+
+| Generated tokens | QKV | QK | Softmax | Weighted V | Output projection | Forward total |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 0.840 s | 0.066 s | 0.002 s | 0.017 s | 0.428 s | 3.357 s |
+| 4 | 0.940 s | 0.093 s | 0.002 s | 0.025 s | 0.459 s | 3.651 s |
+| 8 | 1.076 s | 0.117 s | 0.003 s | 0.030 s | 0.520 s | 4.562 s |
+| 16 | 1.441 s | 0.224 s | 0.005 s | 0.057 s | 0.691 s | 6.371 s |
+
+Stage shares of total forward time:
+
+| Generated tokens | QK share | Softmax share | Weighted V share | Measured attention subtotal |
+| ---: | ---: | ---: | ---: | ---: |
+| 2 | 1.97% | 0.05% | 0.50% | 40.3% |
+| 4 | 2.54% | 0.06% | 0.69% | 41.6% |
+| 8 | 2.56% | 0.06% | 0.65% | 38.2% |
+| 16 | 3.51% | 0.07% | 0.90% | 38.0% |
+
+QK is therefore a small fraction of end-to-end inference time. The largest
+measured attention costs are QKV projections and the attention output
+projection. Softmax and weighted V are currently negligible by comparison.
+This evidence does not justify spending substantial time on another QK
+kernel yet. The temporary instrumentation was not left in the source; raw
+logs are in [`raw/attention-stages/`](raw/attention-stages/).
+
 ## Future entries
 
 New optimization branches should append a row or section here containing:
