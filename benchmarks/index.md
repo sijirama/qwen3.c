@@ -196,6 +196,38 @@ This evidence does not justify spending substantial time on another QK
 kernel yet. The temporary instrumentation was not left in the source; raw
 logs are in [`raw/attention-stages/`](raw/attention-stages/).
 
+## Full forward-function breakdown
+
+The current QK+V working-tree implementation was instrumented temporarily at
+8 OpenMP threads. Timings cover the complete `qwen3_forward()` call,
+including all 28 layers, prefill, and decode forwards. Each workload was run
+three times; values below are medians. Stage percentages are approximate
+because each stage and the total are independently timed per run.
+
+| Generated tokens | Embedding | Attention norm | Attention | Attn residual | FFN norm | MLP | FFN residual | Final norm | Logits |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 0.000 s | 0.014 s | 1.996 s | 0.003 s | 0.014 s | 2.536 s | 0.003 s | 0.000 s | 0.204 s |
+| 4 | 0.000 s | 0.010 s | 2.494 s | 0.003 s | 0.011 s | 3.065 s | 0.003 s | 0.000 s | 0.245 s |
+| 8 | 0.001 s | 0.013 s | 2.581 s | 0.003 s | 0.012 s | 3.184 s | 0.003 s | 0.000 s | 0.513 s |
+| 16 | 0.000 s | 0.017 s | 4.283 s | 0.005 s | 0.017 s | 5.123 s | 0.005 s | 0.000 s | 1.362 s |
+
+Measured total forward times were 4.691, 5.832, 6.310, and 10.821 seconds
+for 2/4/8/16 generated tokens respectively. Approximate shares:
+
+| Generated tokens | Attention | MLP | Final logits | All normalization combined |
+| ---: | ---: | ---: | ---: | ---: |
+| 2 | 42.6% | 54.1% | 4.3% | 0.6% |
+| 4 | 42.8% | 52.6% | 4.2% | 0.4% |
+| 8 | 40.9% | 50.5% | 8.1% | 0.4% |
+| 16 | 39.6% | 47.3% | 12.6% | 0.3% |
+
+The MLP is the largest forward-pass cost, followed by attention. The final
+logits projection becomes increasingly important at longer generation
+lengths. Embedding lookup and residual additions are negligible, while all
+normalization stages together remain below 1% in these measurements. Raw
+stage logs are in [`raw/forward-stages/`](raw/forward-stages/); the temporary
+instrumentation was not added to the source.
+
 ## Future entries
 
 New optimization branches should append a row or section here containing:

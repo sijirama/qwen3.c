@@ -1,0 +1,52 @@
+Generation time: 6.234 seconds (4 new tokens)
+Prompt tokens: 21
+Logits allocation bytes: 607744
+Prefill forward seconds: 5.088491
+Decode forward seconds: 1.125263
+Attention QKV seconds: 1.616443
+Attention QK seconds: 0.172711
+Attention softmax seconds: 0.003825
+Attention weighted V seconds: 0.047590
+Attention output projection seconds: 0.698169
+Forward total seconds: 6.213725
+Forward embedding seconds: 0.000406
+Forward attention norm seconds: 0.012302
+Forward attention seconds: 2.654352
+Forward attention residual seconds: 0.003663
+Forward FFN norm seconds: 0.012693
+Forward MLP seconds: 3.227301
+Forward FFN residual seconds: 0.003660
+Forward final norm seconds: 0.000429
+Forward logits seconds: 0.298557
+tokenizer.ggml.pre: qwen2
+Loaded Qwen3 GGUF successfully: 28 layers, 310 tensors, 1024 hidden size
+ Tokenizer vocab size: 151936
+ Tokenizer merge count: 151387
+<think>
+
+</think>
+
+
+	Command being timed: "/tmp/qwen3-attnv/qwen3-full-timed /home/sijirama/Desktop/me/coder/qwen3/models/Qwen3-0.6B-Q8_0.gguf -tokens 4"
+	User time (seconds): 33.95
+	System time (seconds): 0.36
+	Percent of CPU this job got: 538%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:06.37
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 640544
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 0
+	Minor (reclaiming a frame) page faults: 14490
+	Voluntary context switches: 7763
+	Involuntary context switches: 3574
+	Swaps: 0
+	File system inputs: 0
+	File system outputs: 8
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0
