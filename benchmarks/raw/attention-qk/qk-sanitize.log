@@ -1,0 +1,12 @@
+Generation time: 3.110 seconds (2 new tokens)
+Prompt tokens: 21
+Logits allocation bytes: 607744
+Prefill forward seconds: 2.935749
+Decode forward seconds: 0.158544
+tokenizer.ggml.pre: qwen2
+Loaded Qwen3 GGUF successfully: 28 layers, 310 tensors, 1024 hidden size
+ Tokenizer vocab size: 151936
+ Tokenizer merge count: 151387
+<think>
+
+

@@ -117,6 +117,53 @@ infinity, sanitizer, or crash markers. An ASan/UBSan two-token smoke run also
 completed without diagnostics. Raw logs are in
 [`raw/attention-v/`](raw/attention-v/).
 
+## Attention QK AVX2/FMA kernel
+
+This is the next working-tree optimization on top of the attention-V kernel.
+It vectorizes the Q·K dot product with AVX2/FMA while retaining the V kernel
+and scalar fallback. The four-way comparison is SIMD-linear, SIMD+OpenMP,
+attention-V, and attention-QK+V. The QK+V source is based on `1be5621` and
+was not committed during this benchmark.
+
+Median total wall time in seconds:
+
+| Implementation / threads | 2 tokens | 4 tokens | 8 tokens | 16 tokens |
+| --- | ---: | ---: | ---: | ---: |
+| SIMD-linear, 1 thread (`4d739ee`) | 8.890 | 10.132 | 12.436 | 17.828 |
+| SIMD+OpenMP, 8 threads (`690efc1`) | 3.541 | 4.246 | 5.706 | 8.727 |
+| Attention-V, 8 threads | 3.209 | 3.874 | 4.562 | 6.145 |
+| Attention-QK+V, 8 threads | 3.788 | 4.040 | 5.862 | 9.011 |
+
+Compared directly with the recorded attention-V results, QK+V speedup was
+-18.0%, -4.3%, -28.5%, and -46.6% at 8 threads for 2/4/8/16 tokens. At 4
+threads it was -33.7%, -28.0%, -66.9%, and -4.6%; at one thread it was
+16.8%, 43.4%, 46.3%, and 10.0%. Positive values mean QK+V was faster.
+These measurements do not show a stable end-to-end speedup from the QK
+kernel; the 8-thread attention-V implementation remains the better measured
+default.
+
+QK+V prefill/decode-forward medians were:
+
+| Threads | Tokens | Prefill / TTFT proxy | Decode |
+| ---: | ---: | ---: | ---: |
+| 1 | 2 | 9.016 s | 0.800 s |
+| 1 | 4 | 7.547 s | 1.434 s |
+| 1 | 8 | 8.048 s | 3.520 s |
+| 1 | 16 | 9.105 s | 8.391 s |
+| 4 | 2 | 6.121 s | 0.365 s |
+| 4 | 4 | 5.024 s | 1.789 s |
+| 4 | 8 | 7.979 s | 3.301 s |
+| 4 | 16 | 4.916 s | 4.517 s |
+| 8 | 2 | 3.447 s | 0.288 s |
+| 8 | 4 | 3.200 s | 0.888 s |
+| 8 | 8 | 4.133 s | 1.493 s |
+| 8 | 16 | 3.984 s | 4.519 s |
+
+All 36 QK+V processes completed successfully. Generated output matched the
+attention-V run for the tested prompt. The QK+V ASan/UBSan two-token smoke
+run completed without diagnostics. Raw logs are in
+[`raw/attention-qk/`](raw/attention-qk/).
+
 ## Future entries
 
 New optimization branches should append a row or section here containing:
