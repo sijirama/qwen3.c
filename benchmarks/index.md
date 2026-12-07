@@ -73,6 +73,50 @@ markers in the captured output. Raw logs are in [`raw/simd/`](raw/simd/).
 These runs validate performance and process health only; they do not replace
 numerical equivalence testing against the scalar implementation.
 
+## Attention-V AVX2/FMA kernel
+
+This benchmark evaluates the uncommitted working-tree change based on
+`1be5621`, which adds an AVX2/FMA weighted-value accumulation kernel inside
+attention while preserving the scalar fallback. It is compared with the two
+previous optimization revisions: SIMD-linear `4d739ee` and SIMD+OpenMP
+`690efc1`. The existing SIMD and OpenMP results use the same model, prompt,
+compiler flags, and three-repeat 2/4/8/16-token contract. The new kernel was
+run at 1, 4, and 8 OpenMP threads for three repetitions each.
+
+Median total wall time in seconds:
+
+| Implementation / threads | 2 tokens | 4 tokens | 8 tokens | 16 tokens |
+| --- | ---: | ---: | ---: | ---: |
+| SIMD-linear, 1 thread (`4d739ee`) | 8.890 | 10.132 | 12.436 | 17.828 |
+| SIMD+OpenMP, 1 thread (`690efc1`) | 9.376 | 10.133 | 15.324 | 18.506 |
+| SIMD+OpenMP, 4 threads (`690efc1`) | 5.096 | 5.887 | 8.455 | 9.941 |
+| SIMD+OpenMP, 8 threads (`690efc1`) | 3.541 | 4.246 | 5.706 | 8.727 |
+| Attention-V + OpenMP, 1 thread | 11.963 | 15.898 | 21.708 | 19.806 |
+| Attention-V + OpenMP, 4 threads | 4.856 | 5.330 | 6.767 | 9.306 |
+| Attention-V + OpenMP, 8 threads | 3.209 | 3.874 | 4.562 | 6.145 |
+
+Relative to the previous 8-thread SIMD+OpenMP implementation, the Attention-V
+kernel changed total wall time by -9.4%, -8.8%, -20.0%, and -29.6% for 2, 4,
+8, and 16 generated tokens respectively. At four threads the changes were
+-4.7%, -9.5%, -20.0%, and -6.4%. At one thread it was slower by 27.6%, 56.8%,
+41.7%, and 7.0%. Thus the kernel is beneficial at higher thread counts but
+does not improve the single-thread path.
+
+For the 8-thread runs, the median prefill/decode-forward timings were:
+
+| Tokens | Previous OpenMP prefill / decode | Attention-V prefill / decode |
+| ---: | ---: | ---: |
+| 2 | 3.272 / 0.243 s | 2.957 / 0.220 s |
+| 4 | 3.504 / 0.759 s | 3.007 / 0.856 s |
+| 8 | 3.446 / 1.842 s | 3.059 / 1.488 s |
+| 16 | 3.357 / 3.896 s | 2.929 / 3.195 s |
+
+The generated output matched the previous OpenMP implementation in the
+tested workloads. All 36 new processes exited successfully, with no NaN,
+infinity, sanitizer, or crash markers. An ASan/UBSan two-token smoke run also
+completed without diagnostics. Raw logs are in
+[`raw/attention-v/`](raw/attention-v/).
+
 ## Future entries
 
 New optimization branches should append a row or section here containing:
