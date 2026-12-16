@@ -97,7 +97,20 @@ struct Qwen3Model {
     struct Tensor output;
 };
 
-// KV CACHE
+struct BPESymbol {
+    size_t start;
+    size_t len;
+};
+
+struct BPESymbolList {
+    struct BPESymbol* items;
+    size_t count;
+};
+
+struct TokenIDs {
+    uint32_t* items;
+    size_t count;
+};
 
 typedef struct {
     float* keys;    // [capacity, dim]
@@ -106,6 +119,63 @@ typedef struct {
     int length;     // number of tokens currently stored
     int dim;        // width of each key and value vector
 } KVCache;
+
+typedef enum { PREFILL, DECODE, FINISHED } RequestState;
+
+/*
+ * this represents the persistent state of a request. it exists from when
+ * the request comes into our inference engine until generation is done
+ * and we free its resources.
+ *
+ * each request has its own prompt tokens, generated tokens, kv caches
+ * and generation state. regardless of how many forward passes we run,
+ * this struct stays in memory and gets updated as we generate more tokens.
+ *
+ * the prompt string is borrowed, and we use the seq_id to access the
+ * request in our request array.
+ */
+
+typedef struct {
+    uint32_t seq_id;
+
+    const char* prompt;
+    struct TokenIDs prompt_ids;
+
+    KVCache* caches;
+
+    uint32_t* generated;
+    size_t generated_count;
+    size_t max_new_tokens;
+
+    RequestState state;
+} Qwen3Request;
+
+/*
+ * this represents a single token that we want to process in the current
+ * forward pass. unlike the request struct, it doesn't own any persistent
+ * resources.
+ *
+ * it basically tells qwen3_forward which token we're processing, which
+ * sequence it belongs to, its position in that sequence and whether
+ * we need to compute logits for it.
+ *
+ * a request can have multiple batch tokens during prefill, one during
+ * decode and none when it's finished.
+ *
+ * before each forward pass, qwen3_generate constructs an array of these
+ * using the information from our request structs.
+ */
+
+typedef struct {
+    uint32_t token_id;
+    uint32_t seq_id;
+    size_t position;
+    bool needs_logits;
+} BatchToken;
+
+// =====================================================================================
+// KV CACHE
+// =====================================================================================
 
 void kv_cache_free(KVCache* cache) {
     if(cache == NULL) {
@@ -1055,21 +1125,6 @@ cleanup:
 
     return result;
 }
-
-struct BPESymbol {
-    size_t start;
-    size_t len;
-};
-
-struct BPESymbolList {
-    struct BPESymbol* items;
-    size_t count;
-};
-
-struct TokenIDs {
-    uint32_t* items;
-    size_t count;
-};
 
 /*
 
@@ -2624,255 +2679,283 @@ cleanup:
     return NULL;
 }
 
-bool qwen3_generate(struct Qwen3Model* model,
-                    struct Qwen3Tokenizer* tokenizer,
-                    KVCache* caches,
-                    const char* prompt,
-                    size_t max_new_tokens) {
-    if(!model || !tokenizer || !caches || !prompt || max_new_tokens == 0)
+/*
+ * prepares a request before we start generation.
+ *
+ * we tokenize the prompt, allocate the kv caches for each
+ * layer and allocate the buffer for the generated tokens.
+ *
+ * each request owns these resources independently.
+ * if anything fails, we leave cleanup to qwen3_request_free.
+ */
+
+bool qwen3_request_init(struct Qwen3Model* model,
+                        struct Qwen3Tokenizer* tokenizer,
+                        Qwen3Request* request) {
+    if(!model || !tokenizer || !request || !request->prompt ||
+       request->max_new_tokens == 0)
         return false;
 
-    struct timespec start_time;
-    struct timespec end_time;
-
-    clock_gettime(CLOCK_MONOTONIC, &start_time);
-
-    const size_t vocab_size = model->config.vocab_size;
     const size_t num_layers = model->config.num_layers;
 
-    if(num_layers == 0 || vocab_size == 0 || vocab_size > UINT32_MAX ||
-       vocab_size > SIZE_MAX / sizeof(float))
+    if(num_layers == 0)
         return false;
 
-    bool success = false;
+    // tokenize the request's prompt
 
-    struct TokenIDs prompt_ids = {0};
+    if(!prepare_prompt(tokenizer, request->prompt, &request->prompt_ids))
+        return false;
 
-    uint32_t* generated = NULL;
-    float* logits = NULL;
-    char* decoded = NULL;
+    if(request->prompt_ids.count == 0)
+        return false;
 
-    size_t generated_count = 0;
-    bool initialized_caches = false;
+    // calculate how much space we need in the kv cache
 
-    // ---------------------------------------------
-    // 1. Prepare and tokenize the chat prompt
-    // ---------------------------------------------
+    if(request->max_new_tokens - 1 > SIZE_MAX - request->prompt_ids.count)
+        return false;
 
-    if(!prepare_prompt(tokenizer, prompt, &prompt_ids))
-        goto cleanup;
-
-    if(prompt_ids.count == 0)
-        goto cleanup;
-
-    // ---------------------------------------------
-    // 2. Validate KV cache capacity
-    // ---------------------------------------------
-
-    // The final sampled token does not need another
-    // forward pass during single-turn generation.
-
-    if(max_new_tokens - 1 > SIZE_MAX - prompt_ids.count)
-        goto cleanup;
-
-    size_t required_capacity = prompt_ids.count + max_new_tokens - 1;
+    size_t required_capacity =
+        request->prompt_ids.count + request->max_new_tokens - 1;
 
     size_t kv_dim =
         (size_t)model->config.num_kv_heads * (size_t)model->config.head_dim;
 
-    if(kv_dim == 0 || kv_dim > INT32_MAX ||
-       required_capacity > (size_t)INT32_MAX)
-        goto cleanup;
+    if(kv_dim == 0 || kv_dim > INT32_MAX || required_capacity > INT32_MAX)
+        return false;
+
+    // allocate the request's layer-specific kv caches
+
+    request->caches = calloc(num_layers, sizeof(KVCache));
+
+    if(!request->caches)
+        return false;
 
     for(size_t i = 0; i < num_layers; i++) {
-        if(!caches[i].keys && !caches[i].values && caches[i].capacity == 0 &&
-           caches[i].length == 0 && caches[i].dim == 0) {
-            if(kv_cache_init(&caches[i], (int)required_capacity, (int)kv_dim) !=
-               0)
-                goto cleanup;
-
-            initialized_caches = true;
-        }
-
-        if(!caches[i].keys || !caches[i].values || caches[i].capacity <= 0 ||
-           caches[i].length != 0 ||
-           required_capacity > (size_t)caches[i].capacity)
-            goto cleanup;
+        if(kv_cache_init(&request->caches[i],
+                         (int)required_capacity,
+                         (int)kv_dim) != 0)
+            return false;
     }
 
-    // ---------------------------------------------
-    // 3. Allocate generated tokens
-    // ---------------------------------------------
+    // allocate space for the tokens we'll generate
 
-    if(max_new_tokens > SIZE_MAX / sizeof(uint32_t))
-        goto cleanup;
+    if(request->max_new_tokens > SIZE_MAX / sizeof(uint32_t))
+        return false;
 
-    generated = malloc(max_new_tokens * sizeof(uint32_t));
+    request->generated = malloc(request->max_new_tokens * sizeof(uint32_t));
 
-    if(!generated)
-        goto cleanup;
+    if(!request->generated)
+        return false;
 
-    // ---------------------------------------------
-    // 4. Allocate logits
-    // ---------------------------------------------
+    request->generated_count = 0;
+    request->state = PREFILL;
 
-    // Prefill is the largest forward pass.
-    // Subsequent decode passes process one token.
+    return true;
+}
 
-    if(prompt_ids.count > SIZE_MAX / vocab_size)
-        goto cleanup;
+/*
+ * frees all the resources owned by a request.
+ * the original prompt is not freed because the request
+ * doesn't own the prompt string.
+ */
 
-    size_t logits_count = vocab_size;
+void qwen3_request_free(Qwen3Request* request, size_t num_layers) {
+    if(!request)
+        return;
 
-    // // for prefill we need to save every tokens logits, but we actually only
-    // // take the last one
+    if(request->caches) {
+        for(size_t i = 0; i < num_layers; i++) {
+            kv_cache_free(&request->caches[i]);
+        }
 
-    logits = malloc(logits_count * sizeof(float));
+        free(request->caches);
+    }
 
-    if(!logits)
-        goto cleanup;
+    free(request->prompt_ids.items);
+    free(request->generated);
 
-    // ---------------------------------------------
-    // 5. Prefill
-    // ---------------------------------------------
+    request->caches = NULL;
+    request->prompt_ids.items = NULL;
+    request->prompt_ids.count = 0;
+    request->generated = NULL;
+    request->generated_count = 0;
+    request->state = FINISHED;
+}
 
-    if(!qwen3_forward(model,
-                      caches,
-                      prompt_ids.items,
-                      prompt_ids.count,
-                      logits))
-        goto cleanup;
+/*
+ * constructs the batch of tokens we want to process in the
+ * current forward pass.
+ *
+ * if a request is in prefill, we add all its prompt tokens
+ * to the batch and only compute logits for the last token.
+ *
+ * if it's in decode, we add the last generated token and
+ * compute logits for it.
+ *
+ * if the request is finished, we simply skip it.
+ */
 
-    // ---------------------------------------------
-    // 6. Autoregressive decoding
-    // ---------------------------------------------
+bool qwen3_build_batch(Qwen3Request* requests,
+                       size_t num_requests,
+                       BatchToken* batch,
+                       size_t batch_capacity,
+                       size_t* batch_size) {
+    if(!requests || !batch || !batch_size)
+        return false;
 
-    for(size_t step = 0; step < max_new_tokens; step++) {
-        uint32_t next_token = 0;
+    *batch_size = 0;
 
-        // Greedy sampling. - it takes the largest prob
-        for(size_t i = 1; i < vocab_size; i++) {
-            if(logits[i] > logits[next_token]) {
-                next_token = (uint32_t)i;
+    for(size_t i = 0; i < num_requests; i++) {
+        Qwen3Request* request = &requests[i];
+
+        if(request->state == FINISHED)
+            continue;
+
+        if(request->state == PREFILL) {
+            size_t count = request->prompt_ids.count;
+
+            if(count == 0 || count > batch_capacity - *batch_size)
+                return false;
+
+            for(size_t j = 0; j < count; j++) {
+                batch[(*batch_size)++] =
+                    (BatchToken){.token_id = request->prompt_ids.items[j],
+                                 .seq_id = request->seq_id,
+                                 .position = j,
+                                 .needs_logits = (j == count - 1)};
             }
+
+        } else if(request->state == DECODE) {
+            if(request->generated_count == 0 || *batch_size == batch_capacity)
+                return false;
+
+            batch[(*batch_size)++] = (BatchToken){
+                .token_id = request->generated[request->generated_count - 1],
+                .seq_id = request->seq_id,
+                .position =
+                    request->prompt_ids.count + request->generated_count - 1,
+                .needs_logits = true};
+
+        } else {
+            return false;
         }
-
-        // Check stopping tokens.
-
-        if(next_token == QWEN3_IM_END || next_token == 151643)
-            break;
-
-        // Store the generated token.
-
-        generated[generated_count++] = next_token;
-
-        // No need to predict another token if we
-        // have reached the generation limit.
-
-        if(step == max_new_tokens - 1)
-            break;
-
-        // Decode only the newly generated token.
-
-        if(!qwen3_forward(model, caches, &next_token, 1, logits))
-            goto cleanup;
-
-        // Only one token was processed, so its
-        // logits begin at offset zero.
     }
 
-    // ---------------------------------------------
-    // 7. Decode generated tokens into text
-    // ---------------------------------------------
+    return true;
+}
 
-    size_t decoded_capacity = 1;
+bool qwen3_generate(struct Qwen3Model* model,
+                    struct Qwen3Tokenizer* tokenizer,
+                    Qwen3Request* requests,
+                    size_t num_requests) {
+    if(!model || !tokenizer || !requests || num_requests == 0)
+        return false;
 
-    for(size_t i = 0; i < generated_count; i++) {
-        const char* piece = tokenizer->vocab[generated[i]];
+    bool success = false;
 
-        if(!piece)
+    BatchToken* batch = NULL;
+
+    size_t batch_capacity = 0;
+    size_t batch_size = 0;
+
+    // initialize all our requests and calculate the maximum
+    // number of tokens we'll need to hold in a batch
+
+    for(size_t i = 0; i < num_requests; i++) {
+        Qwen3Request* request = &requests[i];
+
+        if(request->seq_id != i)
             goto cleanup;
 
-        size_t len = strlen(piece);
-
-        if(len > SIZE_MAX - decoded_capacity)
+        if(!qwen3_request_init(model, tokenizer, request))
             goto cleanup;
 
-        decoded_capacity += len;
+        if(request->prompt_ids.count > SIZE_MAX - batch_capacity)
+            goto cleanup;
+
+        batch_capacity += request->prompt_ids.count;
     }
 
-    decoded = malloc(decoded_capacity);
+    // allocate the batch once and reuse it for every forward pass
 
-    if(!decoded)
+    if(batch_capacity > SIZE_MAX / sizeof(BatchToken))
         goto cleanup;
 
-    if(!qwen3_decode(tokenizer,
-                     generated,
-                     generated_count,
-                     decoded,
-                     decoded_capacity))
+    batch = malloc(batch_capacity * sizeof(BatchToken));
+
+    if(!batch)
         goto cleanup;
 
-    // ---------------------------------------------
-    // 8. Print generated text
-    // ---------------------------------------------
+    // keep generating until all our requests are finished
 
-    printf("%s\n", decoded);
+    while(true) {
+        // construct the batch for the current forward pass
+
+        if(!qwen3_build_batch(requests,
+                              num_requests,
+                              batch,
+                              batch_capacity,
+                              &batch_size))
+            goto cleanup;
+
+        // if there are no tokens left to process,
+        // all our requests are finished
+
+        if(batch_size == 0)
+            break;
+
+        // todo: execute the forward pass
+
+        // todo: sample from the logits for each request
+
+        // todo: update generated tokens and request states
+
+        // temporary exit until we implement the above
+        goto cleanup;
+    }
+
+    // todo: decode and print the generated tokens for each request
 
     success = true;
 
 cleanup:
-
-    if(!success && initialized_caches) {
-        for(size_t i = 0; i < num_layers; i++)
-            kv_cache_free(&caches[i]);
-    }
-
-    clock_gettime(CLOCK_MONOTONIC, &end_time);
-
-    double elapsed_seconds =
-        (double)(end_time.tv_sec - start_time.tv_sec) +
-        (double)(end_time.tv_nsec - start_time.tv_nsec) / 1000000000.0;
-
-    fprintf(stderr,
-            "Generation time: %.3f seconds (%zu new tokens)\n",
-            elapsed_seconds,
-            generated_count);
-
-    free(prompt_ids.items);
-    free(generated);
-    free(logits);
-    free(decoded);
-
+    free(batch);
     return success;
 }
 
-#ifndef QWEN3_TEST
-int main(int argc, char** argv) {
-    if(argc < 2) {
-        fprintf(stderr, "Usage: %s model.gguf [-tokens N]\n", argv[0]);
-        return 1;
-    }
-
-    size_t max_new_tokens = 16;
-
-    if(argc == 4 && strcmp(argv[2], "-tokens") == 0) {
-        char* end = NULL;
-        unsigned long long parsed = strtoull(argv[3], &end, 10);
-
-        if(argv[3][0] == '\0' || !end || *end != '\0' || parsed == 0 ||
-           parsed > SIZE_MAX) {
-            fprintf(stderr, "Invalid token count: %s\n", argv[3]);
-            return 1;
+/*
+ * destroys the engine and frees all the resources associated
+ * with it, including the individual requests, their kv caches,
+ * the model and the tokenizer.
+ */
+void qwen3_engine_destroy(struct Qwen3Model* model,
+                          struct Qwen3Tokenizer* tokenizer,
+                          Qwen3Request* requests,
+                          size_t num_requests) {
+    if(model) {
+        if(requests) {
+            for(size_t i = 0; i < num_requests; i++) {
+                qwen3_request_free(&requests[i], model->config.num_layers);
+            }
         }
 
-        max_new_tokens = (size_t)parsed;
-    } else if(argc != 2) {
-        fprintf(stderr, "Usage: %s model.gguf [-tokens N]\n", argv[0]);
+        destroy_model(model);
+        free(model);
+    }
+
+    if(tokenizer)
+        destroy_tokenizer(tokenizer);
+}
+
+int main(int argc, char** argv) {
+    if(argc != 2) {
+        fprintf(stderr, "Usage: %s model.gguf\n", argv[0]);
         return 1;
     }
 
     _Static_assert(sizeof(block_q8_0) == 34, "Invalid Q8_0 block size");
+
+    // prepare the model and tokenizer
 
     struct Qwen3Tokenizer tokenizer = {0};
     struct Qwen3Model* model = prepare_model(argv[1], &tokenizer);
@@ -2882,8 +2965,6 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    KVCache* caches = calloc(model->config.num_layers, sizeof(KVCache));
-
     printf(
         "Loaded Qwen3 GGUF successfully: %u layers, %llu tensors, %u hidden "
         "size\n",
@@ -2891,33 +2972,37 @@ int main(int argc, char** argv) {
         (unsigned long long)model->header.tensor_count,
         model->config.hidden_size);
 
-    printf(" Tokenizer vocab size: %llu\n",
-           (unsigned long long)tokenizer.vocab_size);
+    // for now we're doing static batching, so we're hardcoding
+    // our requests, their sequence ids and generation limits
 
-    printf(" Tokenizer merge count: %llu\n",
-           (unsigned long long)tokenizer.merge_count);
+    Qwen3Request requests[] = {
+        {.seq_id = 0,
+         .prompt = "Explain what a computer is in one sentence. /no_think",
+         .max_new_tokens = 16,
+         .state = PREFILL},
 
-    if(!qwen3_generate(model,
-                       &tokenizer,
-                       caches,
-                       "Explain what a computer is in one sentence. /no_think",
-                       max_new_tokens)) {
+        {.seq_id = 1,
+         .prompt = "What is gravity? /no_think",
+         .max_new_tokens = 32,
+         .state = PREFILL},
+
+        {.seq_id = 2,
+         .prompt = "Explain how the internet works. /no_think",
+         .max_new_tokens = 24,
+         .state = PREFILL}};
+
+    size_t num_requests = sizeof(requests) / sizeof(requests[0]);
+
+    // generate responses for all our requests
+
+    bool success = qwen3_generate(model, &tokenizer, requests, num_requests);
+
+    if(!success)
         fprintf(stderr, "Generation failed\n");
-        for(size_t i = 0; i < model->config.num_layers; i++)
-            kv_cache_free(&caches[i]);
-        free(caches);
-        destroy_model(model);
-        free(model);
-        destroy_tokenizer(&tokenizer);
-        return 1;
-    }
 
-    for(size_t i = 0; i < model->config.num_layers; i++)
-        kv_cache_free(&caches[i]);
-    free(caches);
-    destroy_model(model);
-    free(model);
-    destroy_tokenizer(&tokenizer);
-    return 0;
+    // free all the resources regardless of whether generation succeeded
+
+    qwen3_engine_destroy(model, &tokenizer, requests, num_requests);
+
+    return success ? 0 : 1;
 }
-#endif
