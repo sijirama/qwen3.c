@@ -2180,12 +2180,15 @@ static inline void attention_weighted_v_avx2(const float* values,
 
 bool attention(const struct Qwen3Layer* layer,
                const struct Qwen3Config* config,
-               KVCache* caches,
+               Qwen3Request* requests,
+               size_t num_requests,
+               const BatchToken* batch,
                const float* input,
                float* output,
                size_t n_tokens,
                size_t layer_index) {
-    if(!layer || !config || !input || !output || n_tokens == 0)
+    if(!layer || !config || !requests || num_requests == 0 || !batch ||
+       !input || !output || n_tokens == 0 || layer_index >= config->num_layers)
         return false;
 
     const size_t num_heads = config->num_heads;
@@ -2194,65 +2197,117 @@ bool attention(const struct Qwen3Layer* layer,
     const size_t hidden_size = config->hidden_size;
 
     if(num_heads == 0 || num_kv_heads == 0 || head_dim == 0 ||
-       num_heads % num_kv_heads != 0)
+       hidden_size == 0 || num_heads % num_kv_heads != 0)
         return false;
 
     const size_t group_size = num_heads / num_kv_heads;
 
-    // Prevent overflow in dimension and allocation calculations.
     if(num_heads > SIZE_MAX / head_dim || num_kv_heads > SIZE_MAX / head_dim)
         return false;
 
     const size_t q_dim = num_heads * head_dim;
     const size_t kv_dim = num_kv_heads * head_dim;
 
-    if(n_tokens > SIZE_MAX / q_dim || n_tokens > SIZE_MAX / kv_dim ||
-       n_tokens > SIZE_MAX / sizeof(float))
+    if(n_tokens > SIZE_MAX / q_dim || n_tokens > SIZE_MAX / kv_dim)
         return false;
 
     const size_t q_count = n_tokens * q_dim;
     const size_t kv_count = n_tokens * kv_dim;
 
     if(q_count > SIZE_MAX / sizeof(float) ||
-       kv_count > SIZE_MAX / sizeof(float))
+       kv_count > SIZE_MAX / sizeof(float) ||
+       num_requests > SIZE_MAX / sizeof(size_t))
         return false;
-
-    // prep kv cache
-    KVCache* cache = &caches[layer_index];
-    if(cache == NULL)
-        return false;
-    if(n_tokens > (size_t)(cache->capacity - cache->length))
-        return false;
-    size_t past_len = cache->length;
 
     bool success = false;
 
     float* q = NULL;
+    float* k = NULL;
+    float* v = NULL;
     float* scores = NULL;
     float* attn_out = NULL;
 
-    // Q: [n_tokens, num_heads, head_dim]
-    // K: [n_tokens, num_kv_heads, head_dim]
-    // V: [n_tokens, num_kv_heads, head_dim]
+    size_t* new_lengths = NULL;
+    size_t max_seq_len = 0;
+
+    // --------------------------------------------------
+    // 1. validate caches and calculate new sequence lengths
+    // --------------------------------------------------
+
+    new_lengths = calloc(num_requests, sizeof(size_t));
+
+    if(!new_lengths)
+        goto cleanup;
+
+    // initialize the expected length of each request's cache
+
+    for(size_t i = 0; i < num_requests; i++) {
+        if(requests[i].seq_id != i || !requests[i].caches)
+            goto cleanup;
+
+        KVCache* cache = &requests[i].caches[layer_index];
+
+        if(!cache->keys || !cache->values || cache->capacity <= 0 ||
+           cache->length < 0 || cache->length > cache->capacity ||
+           cache->dim <= 0 || (size_t)cache->dim != kv_dim)
+            goto cleanup;
+
+        new_lengths[i] = (size_t)cache->length;
+    }
+
+    // validate that each token belongs to a valid sequence
+    // and is being appended at the correct cache position
+
+    for(size_t t = 0; t < n_tokens; t++) {
+        const size_t seq_id = batch[t].seq_id;
+        const size_t position = batch[t].position;
+
+        if(seq_id >= num_requests)
+            goto cleanup;
+
+        KVCache* cache = &requests[seq_id].caches[layer_index];
+
+        if(position != new_lengths[seq_id] ||
+           position >= (size_t)cache->capacity)
+            goto cleanup;
+
+        new_lengths[seq_id]++;
+
+        // find the longest context any query will attend to
+
+        if(new_lengths[seq_id] > max_seq_len)
+            max_seq_len = new_lengths[seq_id];
+    }
+
+    if(max_seq_len > SIZE_MAX / sizeof(float))
+        goto cleanup;
+
+    // --------------------------------------------------
+    // 2. allocate temporary attention buffers
+    // --------------------------------------------------
+
+    // q: [n_tokens, num_heads, head_dim]
+    // k: [n_tokens, num_kv_heads, head_dim]
+    // v: [n_tokens, num_kv_heads, head_dim]
 
     q = malloc(q_count * sizeof(float));
-    float* k = cache->keys + past_len * kv_dim;
-    float* v = cache->values + past_len * kv_dim;
+    k = malloc(kv_count * sizeof(float));
+    v = malloc(kv_count * sizeof(float));
 
-    // Reusable attention scores for one query token and head.
-    // tokens in cache + new input sequence
-    size_t total_len = past_len + n_tokens;
-    scores = malloc(total_len * sizeof(float));
+    // reusable scores buffer large enough for the longest
+    // sequence being processed in this batch
 
-    // Concatenated attention output:
-    // [n_tokens, num_heads * head_dim]
+    scores = malloc(max_seq_len * sizeof(float));
+
+    // concatenated attention output: [n_tokens, q_dim]
+
     attn_out = malloc(q_count * sizeof(float));
 
     if(!q || !k || !v || !scores || !attn_out)
         goto cleanup;
 
     // --------------------------------------------------
-    // 1. Q, K, V projections
+    // 3. batched q, k and v projections
     // --------------------------------------------------
 
     if(!linear_q8_0(&layer->attn_q, input, q, n_tokens, hidden_size, q_dim))
@@ -2265,7 +2320,7 @@ bool attention(const struct Qwen3Layer* layer,
         goto cleanup;
 
     // --------------------------------------------------
-    // 2. Normalize Q and K independently per head
+    // 4. normalize q and k independently per head
     // --------------------------------------------------
 
     if(!rms_norm_heads_inplace(&layer->attn_q_norm,
@@ -2285,75 +2340,92 @@ bool attention(const struct Qwen3Layer* layer,
         goto cleanup;
 
     // --------------------------------------------------
-    // 3. Apply RoPE to Q and K
+    // 5. apply rope using each token's sequence position
     // --------------------------------------------------
 
-    if(!rope_inplace(q,
-                     n_tokens,
-                     num_heads,
-                     head_dim,
-                     past_len,
-                     config->rope_theta))
-        goto cleanup;
+    // tokens in the batch may belong to different sequences,
+    // so their positions are no longer relative to one past_len
 
-    if(!rope_inplace(k,
-                     n_tokens,
-                     num_kv_heads,
-                     head_dim,
-                     past_len,
-                     config->rope_theta))
-        goto cleanup;
+    for(size_t t = 0; t < n_tokens; t++) {
+        const size_t position = batch[t].position;
 
-    // Append position-encoded K and projected V.
-    // if(kv_cache_append(cache, k, v, n_tokens) != 0)
-    //     goto cleanup;
-    // we no longer need append since we're projecting directly into the cache
-    // allocations
+        float* q_token = q + t * q_dim;
+        float* k_token = k + t * kv_dim;
+
+        if(!rope_inplace(q_token,
+                         1,
+                         num_heads,
+                         head_dim,
+                         position,
+                         config->rope_theta))
+            goto cleanup;
+
+        if(!rope_inplace(k_token,
+                         1,
+                         num_kv_heads,
+                         head_dim,
+                         position,
+                         config->rope_theta))
+            goto cleanup;
+    }
 
     // --------------------------------------------------
-    // 4. Scaled dot-product attention with GQA
+    // 6. distribute k and v into their respective caches
+    // --------------------------------------------------
+
+    // we can no longer project directly into one cache since
+    // the tokens in our batch belong to different sequences
+
+    for(size_t t = 0; t < n_tokens; t++) {
+        const size_t seq_id = batch[t].seq_id;
+        const size_t position = batch[t].position;
+
+        KVCache* cache = &requests[seq_id].caches[layer_index];
+
+        memcpy(cache->keys + position * kv_dim,
+               k + t * kv_dim,
+               kv_dim * sizeof(float));
+
+        memcpy(cache->values + position * kv_dim,
+               v + t * kv_dim,
+               kv_dim * sizeof(float));
+    }
+
+    // --------------------------------------------------
+    // 7. scaled dot-product attention with gqa
     // --------------------------------------------------
 
     const float scale = 1.0f / sqrtf((float)head_dim);
 
-    // Loop over query tokens.
     for(size_t t = 0; t < n_tokens; t++) {
-        // Each query head computes its own attention.
+        // retrieve the cache belonging to this query's sequence
+
+        const size_t seq_id = batch[t].seq_id;
+        const size_t position = batch[t].position;
+
+        KVCache* cache = &requests[seq_id].caches[layer_index];
+
+        // causal attention allows this token to attend to
+        // every token in its sequence up to and including itself
+
+        const size_t seq_len = position + 1;
 
         for(size_t h = 0; h < num_heads; h++) {
-            // GQA: multiple Q heads share one KV head.
+            // multiple query heads share one kv head
+
             const size_t kv_h = h / group_size;
 
-            // Q vector for token t, head h.
-            // Shape: [head_dim]
             const float* q_head = q + (t * num_heads + h) * head_dim;
 
             // ------------------------------------------
-            // 4a. Calculate attention scores: QK^T
+            // 7a. calculate attention scores: qk^t
             // ------------------------------------------
 
-            // Causal attention:
-            // Token t can attend only to tokens 0..t.
+            // only attend to keys from the current sequence
 
-            // by now we only have our Q head for the t token,
-            // we will get the K head in the loop
-            // according to metadata, this should be aroun 128 floats each
-
-            // this loops through all the tokens in the cache and the current
-            // tokens we're gotten to the in the input seq
-
-            for(size_t j = 0; j <= t + past_len; j++) {
-                // K vector for token j, KV head kv_h.
-
-                // siji remember causal attention in MHA runs attention but only
-                // within the head, this access the head we wanna compute
-                // because we've appended it to cache by now so we can prep for
-                // the dot product
-
+            for(size_t j = 0; j < seq_len; j++) {
                 const float* k_head =
                     cache->keys + (j * num_kv_heads + kv_h) * head_dim;
-
-                // Dot product of two head_dim vectors.
 
                 float sum = 0.0f;
 
@@ -2369,37 +2441,32 @@ bool attention(const struct Qwen3Layer* layer,
             }
 
             // ------------------------------------------
-            // 4b. Softmax over allowed key tokens
+            // 7b. softmax over allowed key tokens
             // ------------------------------------------
 
-            softmax_inplace(scores, past_len + t + 1);
+            softmax_inplace(scores, seq_len);
 
             // ------------------------------------------
-            // 4c. Weighted sum of V vectors
+            // 7c. weighted sum of v vectors
             // ------------------------------------------
 
-            // Output vector for token t, Q head h.
             float* head_output = attn_out + (t * num_heads + h) * head_dim;
 
 #if defined(__AVX2__) && defined(__FMA__)
             attention_weighted_v_avx2(cache->values,
                                       scores,
                                       head_output,
-                                      past_len + t + 1,
+                                      seq_len,
                                       num_kv_heads,
                                       kv_h,
                                       head_dim);
 #else
-            // Initialize partial output sums.
+
             for(size_t d = 0; d < head_dim; d++) {
                 head_output[d] = 0.0f;
             }
 
-            // loop through each token
-            // for one token_score, perform a weighed dotp with every dim in
-            // it's v_head and add it to the head_output lane
-
-            for(size_t j = 0; j <= past_len + t; j++) {
+            for(size_t j = 0; j < seq_len; j++) {
                 const float* v_head =
                     cache->values + (j * num_kv_heads + kv_h) * head_dim;
 
@@ -2414,7 +2481,7 @@ bool attention(const struct Qwen3Layer* layer,
     }
 
     // --------------------------------------------------
-    // 5. Attention output projection
+    // 8. batched attention output projection
     // --------------------------------------------------
 
     // attn_out: [n_tokens, q_dim]
@@ -2428,14 +2495,28 @@ bool attention(const struct Qwen3Layer* layer,
                     hidden_size))
         goto cleanup;
 
-    cache->length += n_tokens;
+    // --------------------------------------------------
+    // 9. commit the new cache lengths
+    // --------------------------------------------------
+
+    // only update the cache lengths after the entire
+    // attention operation has completed successfully
+
+    for(size_t i = 0; i < num_requests; i++) {
+        KVCache* cache = &requests[i].caches[layer_index];
+
+        cache->length = (int)new_lengths[i];
+    }
 
     success = true;
 
 cleanup:
     free(q);
+    free(k);
+    free(v);
     free(scores);
     free(attn_out);
+    free(new_lengths);
 
     return success;
 }
@@ -2464,36 +2545,79 @@ qwen3_forward()
 
 // logits - n_tokens * model->config.vocab_size * sizeof(float)
 
+/*
+
+old qwen_forward funciton signature
 bool qwen3_forward(struct Qwen3Model* model,
                    KVCache* caches,
                    const uint32_t* token_ids,
                    size_t n_tokens,
                    float* logits) {
-    if(!model || !token_ids || !logits || n_tokens == 0)
+
+## new signature summary
+
+We're passing both the requests and the batch because they serve different
+purposes.
+- requests gives forward access to the persistent KV caches.
+- num_requests is the total number of requests.
+- batch tells forward which tokens to process, their sequence IDs, positions and
+whether they need logits.
+- n_tokens is the number of tokens we're processing in this particular forward
+pass.
+- logits is the output buffer that forward writes into.
+
+*/
+
+bool qwen3_forward(struct Qwen3Model* model,
+                   Qwen3Request* requests,
+                   size_t num_requests,
+                   const BatchToken* batch,
+                   size_t n_tokens,
+                   float* logits) {
+    if(!model || !requests || num_requests == 0 || !batch || !logits ||
+       n_tokens == 0)
         return false;
 
-    size_t hidden_size = model->config.hidden_size;
+    const size_t hidden_size = model->config.hidden_size;
+    const size_t num_layers = model->config.num_layers;
+    const size_t vocab_size = model->config.vocab_size;
 
-    if(hidden_size == 0 || n_tokens > SIZE_MAX / hidden_size ||
+    if(hidden_size == 0 || num_layers == 0 || vocab_size == 0)
+        return false;
+
+    if(n_tokens > SIZE_MAX / hidden_size ||
        n_tokens * hidden_size > SIZE_MAX / sizeof(float))
         return false;
 
-    size_t num_values = n_tokens * hidden_size;
+    const size_t num_values = n_tokens * hidden_size;
 
-    float* hidden = malloc(num_values * sizeof(float));
-    float* normed = malloc(num_values * sizeof(float));
-    float* scratch = malloc(num_values * sizeof(float));
+    float* hidden = NULL;
+    float* normed = NULL;
+    float* scratch = NULL;
+    uint32_t* token_ids = NULL;
 
-    if(!hidden || !normed || !scratch) {
-        free(hidden);
-        free(normed);
-        free(scratch);
-        return false;
-    }
+    hidden = malloc(num_values * sizeof(float));
+    normed = malloc(num_values * sizeof(float));
+    scratch = malloc(num_values * sizeof(float));
 
-    size_t past_len = caches[0].length;
+    if(!hidden || !normed || !scratch)
+        goto cleanup;
 
     // 1. Embedding lookup: token IDs -> F32 hidden states.
+    // extract token ids from the batch into a contiguous array
+
+    token_ids = malloc(n_tokens * sizeof(uint32_t));
+
+    if(!token_ids)
+        goto cleanup;
+
+    for(size_t i = 0; i < n_tokens; i++) {
+        token_ids[i] = batch[i].token_id;
+    }
+
+    // retrieve the embeddings for all tokens in the batch
+
+    // [S,1] -> [S, E_DIM]
     if(!embedding_lookup(&model->token_embedding,
                          token_ids,
                          n_tokens,
@@ -2508,6 +2632,7 @@ bool qwen3_forward(struct Qwen3Model* model,
         struct Qwen3Layer* layer = &model->layers[i];
 
         // 1. Attention normalization
+        // [S, E_DIM]
         if(!rms_norm(&layer->attn_norm,
                      hidden,
                      normed,
@@ -2516,10 +2641,12 @@ bool qwen3_forward(struct Qwen3Model* model,
                      rms_norm_eps))
             goto cleanup;
 
-        // 2. Attention
+        // 2. attention
         if(!attention(layer,
                       &model->config,
-                      caches,
+                      requests,
+                      num_requests,
+                      batch,
                       normed,
                       scratch,
                       n_tokens,
@@ -2555,35 +2682,39 @@ bool qwen3_forward(struct Qwen3Model* model,
                  rms_norm_eps))
         goto cleanup;
 
-    // [n_tokens, hidden_size] -> [n_tokens, vocab_size]
-    // optimization: for both prefill and decode we only ever need the last
-    // token, so we're gonna index and get the hidden vector for the last token
-    // and pass that into this linear equation only, not only does this save our
-    // engine from not doing a ton much more of dot products (prefill), this
-    // also saves our memory we malloc to save this logit
+    // Compute logits only for batch entries that requested them. During
+    // prefill this is the last prompt token for each request; during decode it
+    // is the single token being processed for that request.
+    for(size_t t = 0; t < n_tokens; t++) {
+        if(!batch[t].needs_logits)
+            continue;
 
-    const float* last_hidden = normed + (n_tokens - 1) * hidden_size;
+        if(batch[t].seq_id >= num_requests)
+            goto cleanup;
 
-    if(!linear_q8_0(&model->output,
-                    last_hidden,
-                    logits,
-                    1,
-                    hidden_size,
-                    model->config.vocab_size))
-        goto cleanup;
+        const float* token_hidden = normed + t * hidden_size;
+        float* request_logits = logits + batch[t].seq_id * vocab_size;
+
+        if(!linear_q8_0(&model->output,
+                        token_hidden,
+                        request_logits,
+                        1,
+                        hidden_size,
+                        vocab_size))
+            goto cleanup;
+    }
 
     free(hidden);
     free(normed);
     free(scratch);
+    free(token_ids);
     return true;
 
 cleanup:
     free(hidden);
     free(normed);
     free(scratch);
-    for(size_t i = 0; i < model->config.num_layers; i++) {
-        caches[i].length = past_len;
-    }
+    free(token_ids);
     return false;
 }
 
@@ -2854,9 +2985,15 @@ bool qwen3_generate(struct Qwen3Model* model,
     bool success = false;
 
     BatchToken* batch = NULL;
+    float* logits = NULL;
 
     size_t batch_capacity = 0;
     size_t batch_size = 0;
+
+    const size_t vocab_size = model->config.vocab_size;
+
+    if(vocab_size == 0 || vocab_size > UINT32_MAX)
+        return false;
 
     // initialize all our requests and calculate the maximum
     // number of tokens we'll need to hold in a batch
@@ -2888,6 +3025,21 @@ bool qwen3_generate(struct Qwen3Model* model,
 
     // keep generating until all our requests are finished
 
+    // allocate enough space for one logits row per request
+
+    if(num_requests > SIZE_MAX / vocab_size)
+        goto cleanup;
+
+    size_t logits_count = num_requests * vocab_size;
+
+    if(logits_count > SIZE_MAX / sizeof(float))
+        goto cleanup;
+
+    logits = malloc(logits_count * sizeof(float));
+
+    if(!logits)
+        goto cleanup;
+
     while(true) {
         // construct the batch for the current forward pass
 
@@ -2904,22 +3056,88 @@ bool qwen3_generate(struct Qwen3Model* model,
         if(batch_size == 0)
             break;
 
-        // todo: execute the forward pass
+        if(!qwen3_forward(model,
+                          requests,
+                          num_requests,
+                          batch,
+                          batch_size,
+                          logits))
+            goto cleanup;
 
-        // todo: sample from the logits for each request
+        // Greedily sample one token for every active request, then advance
+        // that request to the next state for the following batch.
+        for(size_t i = 0; i < num_requests; i++) {
+            Qwen3Request* request = &requests[i];
 
-        // todo: update generated tokens and request states
+            if(request->state == FINISHED)
+                continue;
 
-        // temporary exit until we implement the above
-        goto cleanup;
+            const float* request_logits = logits + i * vocab_size;
+            uint32_t next_token = 0;
+
+            for(size_t token = 1; token < vocab_size; token++) {
+                if(request_logits[token] > request_logits[next_token])
+                    next_token = (uint32_t)token;
+            }
+
+            if(next_token == QWEN3_IM_END || next_token == 151643) {
+                request->state = FINISHED;
+                continue;
+            }
+
+            request->generated[request->generated_count++] = next_token;
+
+            if(request->generated_count >= request->max_new_tokens)
+                request->state = FINISHED;
+            else
+                request->state = DECODE;
+        }
     }
 
-    // todo: decode and print the generated tokens for each request
+    for(size_t i = 0; i < num_requests; i++) {
+        Qwen3Request* request = &requests[i];
+        size_t output_capacity = 1;
+
+        for(size_t j = 0; j < request->generated_count; j++) {
+            uint32_t token_id = request->generated[j];
+
+            if(token_id >= tokenizer->vocab_size ||
+               !tokenizer->vocab[token_id])
+                goto cleanup;
+
+            size_t piece_length = strlen(tokenizer->vocab[token_id]);
+
+            if(piece_length > SIZE_MAX - output_capacity)
+                goto cleanup;
+
+            output_capacity += piece_length;
+        }
+
+        char* decoded = malloc(output_capacity);
+
+        if(!decoded)
+            goto cleanup;
+
+        bool decoded_ok = qwen3_decode(tokenizer,
+                                       request->generated,
+                                       request->generated_count,
+                                       decoded,
+                                       output_capacity);
+
+        if(decoded_ok)
+            printf("Request %zu: %s\n", i, decoded);
+
+        free(decoded);
+
+        if(!decoded_ok)
+            goto cleanup;
+    }
 
     success = true;
 
 cleanup:
     free(batch);
+    free(logits);
     return success;
 }
 
@@ -2974,6 +3192,9 @@ int main(int argc, char** argv) {
 
     // for now we're doing static batching, so we're hardcoding
     // our requests, their sequence ids and generation limits
+
+    // Right now, our main() is essentially pretending that three users
+    // submitted requests at the same time.
 
     Qwen3Request requests[] = {
         {.seq_id = 0,
