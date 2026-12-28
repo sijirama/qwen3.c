@@ -120,7 +120,7 @@ typedef struct {
     int dim;        // width of each key and value vector
 } KVCache;
 
-typedef enum { PREFILL, DECODE, FINISHED } RequestState;
+typedef enum { EMPTY, PREFILL, DECODE, FINISHED } RequestState;
 
 /*
  * this represents the persistent state of a request. it exists from when
@@ -136,6 +136,7 @@ typedef enum { PREFILL, DECODE, FINISHED } RequestState;
  */
 
 typedef struct {
+    uint32_t request_id;
     uint32_t seq_id;
 
     const char* prompt;
@@ -172,6 +173,85 @@ typedef struct {
     size_t position;
     bool needs_logits;
 } BatchToken;
+
+/*
+
+We already have Qwen3Request, but that represents a request undergoing
+inference, including its KV caches and generated tokens.
+
+A waiting request doesn't need all those resources yet.We already have
+Qwen3Request, but that represents a request undergoing inference, including its
+KV caches and generated tokens.
+
+A waiting request doesn't need all those resources yet.
+
+ */
+
+typedef struct {
+    uint32_t request_id;
+    const char* prompt;
+    size_t max_new_tokens;
+} IncomingRequest;
+
+#define MAX_WAITING_REQUESTS 128
+#define MAX_ACTIVE_REQUESTS 4
+
+// circular fifo queue
+typedef struct {
+    IncomingRequest items[MAX_WAITING_REQUESTS];
+    size_t head;
+    size_t tail;
+    size_t count;
+} RequestQueue;
+
+typedef struct {
+    struct Qwen3Model* model;
+    struct Qwen3Tokenizer* tokenizer;
+
+    RequestQueue waiting;
+
+    Qwen3Request active[MAX_ACTIVE_REQUESTS];
+    size_t active_count;
+
+    BatchToken* batch;
+    size_t batch_capacity;
+    size_t batch_size;
+
+    float* logits;
+} Qwen3Engine;
+
+// =======================================================
+// WAITING QUEUE
+// =======================================================
+
+// push to the request waiting queue
+bool request_queue_push(RequestQueue* queue, IncomingRequest request) {
+    if(queue->count == MAX_WAITING_REQUESTS)
+        return false;
+
+    queue->items[queue->tail] = request;
+    queue->tail = (queue->tail + 1) % MAX_WAITING_REQUESTS;
+    queue->count++;
+
+    return true;
+}
+
+// pop from the head
+bool request_queue_pop(RequestQueue* queue, IncomingRequest* request) {
+    if(queue->count == 0)
+        return false;
+
+    *request = queue->items[queue->head];
+    queue->head = (queue->head + 1) % MAX_WAITING_REQUESTS;
+    queue->count--;
+
+    return true;
+}
+
+// is the queue empty ??
+bool request_queue_empty(const RequestQueue* queue) {
+    return queue->count == 0;
+}
 
 // =====================================================================================
 // KV CACHE
@@ -2975,6 +3055,30 @@ bool qwen3_build_batch(Qwen3Request* requests,
     return true;
 }
 
+/*
+ * destroys the engine and frees all the resources associated
+ * with it, including the individual requests, their kv caches,
+ * the model and the tokenizer.
+ */
+void qwen3_engine_destroy(struct Qwen3Model* model,
+                          struct Qwen3Tokenizer* tokenizer,
+                          Qwen3Request* requests,
+                          size_t num_requests) {
+    if(model) {
+        if(requests) {
+            for(size_t i = 0; i < num_requests; i++) {
+                qwen3_request_free(&requests[i], model->config.num_layers);
+            }
+        }
+
+        destroy_model(model);
+        free(model);
+    }
+
+    if(tokenizer)
+        destroy_tokenizer(tokenizer);
+}
+
 bool qwen3_generate(struct Qwen3Model* model,
                     struct Qwen3Tokenizer* tokenizer,
                     Qwen3Request* requests,
@@ -3101,8 +3205,7 @@ bool qwen3_generate(struct Qwen3Model* model,
         for(size_t j = 0; j < request->generated_count; j++) {
             uint32_t token_id = request->generated[j];
 
-            if(token_id >= tokenizer->vocab_size ||
-               !tokenizer->vocab[token_id])
+            if(token_id >= tokenizer->vocab_size || !tokenizer->vocab[token_id])
                 goto cleanup;
 
             size_t piece_length = strlen(tokenizer->vocab[token_id]);
@@ -3139,30 +3242,6 @@ cleanup:
     free(batch);
     free(logits);
     return success;
-}
-
-/*
- * destroys the engine and frees all the resources associated
- * with it, including the individual requests, their kv caches,
- * the model and the tokenizer.
- */
-void qwen3_engine_destroy(struct Qwen3Model* model,
-                          struct Qwen3Tokenizer* tokenizer,
-                          Qwen3Request* requests,
-                          size_t num_requests) {
-    if(model) {
-        if(requests) {
-            for(size_t i = 0; i < num_requests; i++) {
-                qwen3_request_free(&requests[i], model->config.num_layers);
-            }
-        }
-
-        destroy_model(model);
-        free(model);
-    }
-
-    if(tokenizer)
-        destroy_tokenizer(tokenizer);
 }
 
 int main(int argc, char** argv) {
