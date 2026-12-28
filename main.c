@@ -253,6 +253,13 @@ bool request_queue_empty(const RequestQueue* queue) {
     return queue->count == 0;
 }
 
+bool qwen3_engine_submit(Qwen3Engine* engine, IncomingRequest request) {
+    if(!engine || !request.prompt || request.max_new_tokens == 0)
+        return false;
+
+    return request_queue_push(&engine->waiting, request);
+}
+
 // =====================================================================================
 // KV CACHE
 // =====================================================================================
@@ -2322,6 +2329,9 @@ bool attention(const struct Qwen3Layer* layer,
     // initialize the expected length of each request's cache
 
     for(size_t i = 0; i < num_requests; i++) {
+        if(requests[i].state == EMPTY)
+            continue;
+
         if(requests[i].seq_id != i || !requests[i].caches)
             goto cleanup;
 
@@ -2343,6 +2353,10 @@ bool attention(const struct Qwen3Layer* layer,
         const size_t position = batch[t].position;
 
         if(seq_id >= num_requests)
+            goto cleanup;
+
+        if(requests[seq_id].state != PREFILL &&
+           requests[seq_id].state != DECODE)
             goto cleanup;
 
         KVCache* cache = &requests[seq_id].caches[layer_index];
@@ -2583,8 +2597,10 @@ bool attention(const struct Qwen3Layer* layer,
     // attention operation has completed successfully
 
     for(size_t i = 0; i < num_requests; i++) {
-        KVCache* cache = &requests[i].caches[layer_index];
+        if(requests[i].state == EMPTY)
+            continue;
 
+        KVCache* cache = &requests[i].caches[layer_index];
         cache->length = (int)new_lengths[i];
     }
 
@@ -3019,7 +3035,7 @@ bool qwen3_build_batch(Qwen3Request* requests,
     for(size_t i = 0; i < num_requests; i++) {
         Qwen3Request* request = &requests[i];
 
-        if(request->state == FINISHED)
+        if(request->state == EMPTY || request->state == FINISHED)
             continue;
 
         if(request->state == PREFILL) {
@@ -3060,158 +3076,152 @@ bool qwen3_build_batch(Qwen3Request* requests,
  * with it, including the individual requests, their kv caches,
  * the model and the tokenizer.
  */
-void qwen3_engine_destroy(struct Qwen3Model* model,
-                          struct Qwen3Tokenizer* tokenizer,
-                          Qwen3Request* requests,
-                          size_t num_requests) {
-    if(model) {
-        if(requests) {
-            for(size_t i = 0; i < num_requests; i++) {
-                qwen3_request_free(&requests[i], model->config.num_layers);
-            }
+
+void qwen3_engine_destroy(Qwen3Engine* engine) {
+    if(!engine)
+        return;
+
+    if(engine->model) {
+        for(size_t i = 0; i < MAX_ACTIVE_REQUESTS; i++) {
+            qwen3_request_free(&engine->active[i],
+                               engine->model->config.num_layers);
         }
 
-        destroy_model(model);
-        free(model);
+        destroy_model(engine->model);
+        free(engine->model);
     }
 
-    if(tokenizer)
-        destroy_tokenizer(tokenizer);
+    if(engine->tokenizer)
+        destroy_tokenizer(engine->tokenizer);
+
+    free(engine->batch);
+    free(engine->logits);
+
+    *engine = (Qwen3Engine){0};
 }
 
-bool qwen3_generate(struct Qwen3Model* model,
-                    struct Qwen3Tokenizer* tokenizer,
-                    Qwen3Request* requests,
-                    size_t num_requests) {
-    if(!model || !tokenizer || !requests || num_requests == 0)
-        return false;
+bool qwen3_engine_prepare_buffers(Qwen3Engine* engine) {
+    size_t required_capacity = 0;
 
-    bool success = false;
+    for(size_t i = 0; i < MAX_ACTIVE_REQUESTS; i++) {
+        Qwen3Request* request = &engine->active[i];
 
-    BatchToken* batch = NULL;
-    float* logits = NULL;
+        size_t count = 0;
 
-    size_t batch_capacity = 0;
-    size_t batch_size = 0;
+        if(request->state == PREFILL)
+            count = request->prompt_ids.count;
+        else if(request->state == DECODE)
+            count = 1;
 
-    const size_t vocab_size = model->config.vocab_size;
+        if(count > SIZE_MAX - required_capacity)
+            return false;
 
-    if(vocab_size == 0 || vocab_size > UINT32_MAX)
-        return false;
-
-    // initialize all our requests and calculate the maximum
-    // number of tokens we'll need to hold in a batch
-
-    for(size_t i = 0; i < num_requests; i++) {
-        Qwen3Request* request = &requests[i];
-
-        if(request->seq_id != i)
-            goto cleanup;
-
-        if(!qwen3_request_init(model, tokenizer, request))
-            goto cleanup;
-
-        if(request->prompt_ids.count > SIZE_MAX - batch_capacity)
-            goto cleanup;
-
-        batch_capacity += request->prompt_ids.count;
+        required_capacity += count;
     }
 
-    // allocate the batch once and reuse it for every forward pass
+    // grow the batch buffer when the current batch needs more space
 
-    if(batch_capacity > SIZE_MAX / sizeof(BatchToken))
-        goto cleanup;
+    if(required_capacity > engine->batch_capacity) {
+        if(required_capacity > SIZE_MAX / sizeof(BatchToken))
+            return false;
 
-    batch = malloc(batch_capacity * sizeof(BatchToken));
+        BatchToken* batch =
+            realloc(engine->batch, required_capacity * sizeof(BatchToken));
 
-    if(!batch)
-        goto cleanup;
+        if(!batch)
+            return false;
 
-    // keep generating until all our requests are finished
+        engine->batch = batch;
+        engine->batch_capacity = required_capacity;
+    }
 
-    // allocate enough space for one logits row per request
+    // allocate one logits row for each possible active slot
 
-    if(num_requests > SIZE_MAX / vocab_size)
-        goto cleanup;
+    if(!engine->logits) {
+        size_t vocab_size = engine->model->config.vocab_size;
 
-    size_t logits_count = num_requests * vocab_size;
+        if(vocab_size == 0 || vocab_size > SIZE_MAX / MAX_ACTIVE_REQUESTS)
+            return false;
 
-    if(logits_count > SIZE_MAX / sizeof(float))
-        goto cleanup;
+        size_t count = MAX_ACTIVE_REQUESTS * vocab_size;
 
-    logits = malloc(logits_count * sizeof(float));
+        if(count > SIZE_MAX / sizeof(float))
+            return false;
 
-    if(!logits)
-        goto cleanup;
+        engine->logits = malloc(count * sizeof(float));
 
-    while(true) {
-        // construct the batch for the current forward pass
+        if(!engine->logits)
+            return false;
+    }
 
-        if(!qwen3_build_batch(requests,
-                              num_requests,
-                              batch,
-                              batch_capacity,
-                              &batch_size))
-            goto cleanup;
+    return true;
+}
 
-        // if there are no tokens left to process,
-        // all our requests are finished
+bool qwen3_engine_sample(Qwen3Engine* engine) {
+    size_t vocab_size = engine->model->config.vocab_size;
 
-        if(batch_size == 0)
-            break;
+    for(size_t t = 0; t < engine->batch_size; t++) {
+        BatchToken* token = &engine->batch[t];
 
-        if(!qwen3_forward(model,
-                          requests,
-                          num_requests,
-                          batch,
-                          batch_size,
-                          logits))
-            goto cleanup;
+        if(!token->needs_logits)
+            continue;
 
-        // Greedily sample one token for every active request, then advance
-        // that request to the next state for the following batch.
-        for(size_t i = 0; i < num_requests; i++) {
-            Qwen3Request* request = &requests[i];
+        if(token->seq_id >= MAX_ACTIVE_REQUESTS)
+            return false;
 
-            if(request->state == FINISHED)
-                continue;
+        Qwen3Request* request = &engine->active[token->seq_id];
 
-            const float* request_logits = logits + i * vocab_size;
-            uint32_t next_token = 0;
+        if(request->state != PREFILL && request->state != DECODE)
+            return false;
 
-            for(size_t token = 1; token < vocab_size; token++) {
-                if(request_logits[token] > request_logits[next_token])
-                    next_token = (uint32_t)token;
-            }
+        if(request->generated_count >= request->max_new_tokens)
+            return false;
 
-            if(next_token == QWEN3_IM_END || next_token == 151643) {
-                request->state = FINISHED;
-                continue;
-            }
+        const float* logits = engine->logits + token->seq_id * vocab_size;
 
-            request->generated[request->generated_count++] = next_token;
+        uint32_t next_token = argmax(logits, vocab_size);
 
-            if(request->generated_count >= request->max_new_tokens)
-                request->state = FINISHED;
-            else
-                request->state = DECODE;
+        // stop generation if we encounter an end token
+
+        if(next_token == QWEN3_IM_END || next_token == 151643) {
+            request->state = FINISHED;
+            continue;
         }
+
+        request->generated[request->generated_count++] = next_token;
+
+        if(request->generated_count >= request->max_new_tokens)
+            request->state = FINISHED;
+        else
+            request->state = DECODE;
     }
 
-    for(size_t i = 0; i < num_requests; i++) {
-        Qwen3Request* request = &requests[i];
+    return true;
+}
+
+bool qwen3_engine_retire(Qwen3Engine* engine) {
+    struct Qwen3Tokenizer* tokenizer = engine->tokenizer;
+
+    for(size_t i = 0; i < MAX_ACTIVE_REQUESTS; i++) {
+        Qwen3Request* request = &engine->active[i];
+
+        if(request->state != FINISHED)
+            continue;
+
+        // calculate how much space we need for the decoded response
+
         size_t output_capacity = 1;
 
         for(size_t j = 0; j < request->generated_count; j++) {
             uint32_t token_id = request->generated[j];
 
             if(token_id >= tokenizer->vocab_size || !tokenizer->vocab[token_id])
-                goto cleanup;
+                return false;
 
             size_t piece_length = strlen(tokenizer->vocab[token_id]);
 
             if(piece_length > SIZE_MAX - output_capacity)
-                goto cleanup;
+                return false;
 
             output_capacity += piece_length;
         }
@@ -3219,7 +3229,7 @@ bool qwen3_generate(struct Qwen3Model* model,
         char* decoded = malloc(output_capacity);
 
         if(!decoded)
-            goto cleanup;
+            return false;
 
         bool decoded_ok = qwen3_decode(tokenizer,
                                        request->generated,
@@ -3227,21 +3237,129 @@ bool qwen3_generate(struct Qwen3Model* model,
                                        decoded,
                                        output_capacity);
 
-        if(decoded_ok)
-            printf("Request %zu: %s\n", i, decoded);
+        if(!decoded_ok) {
+            free(decoded);
+            return false;
+        }
+
+        printf("\nRequest %u: %s\n", request->request_id, decoded);
 
         free(decoded);
 
-        if(!decoded_ok)
-            goto cleanup;
+        printf("[retire] request %u -> slot %zu freed\n",
+               request->request_id,
+               i);
+
+        // release everything owned by the completed request
+
+        qwen3_request_free(request, engine->model->config.num_layers);
+
+        // reset the slot so another request can occupy it
+
+        *request = (Qwen3Request){0};
+
+        engine->active_count--;
     }
 
-    success = true;
+    return true;
+}
 
-cleanup:
-    free(batch);
-    free(logits);
-    return success;
+// we need a function that takes requests from the waiting queue and places them
+// into available active slots.
+
+bool qwen3_engine_admit(Qwen3Engine* engine) {
+    for(size_t i = 0; i < MAX_ACTIVE_REQUESTS; i++) {
+        if(request_queue_empty(&engine->waiting))
+            break;
+
+        Qwen3Request* request = &engine->active[i];
+
+        if(request->state != EMPTY)
+            continue;
+
+        IncomingRequest incoming = engine->waiting.items[engine->waiting.head];
+
+        *request = (Qwen3Request){.request_id = incoming.request_id,
+                                  .seq_id = i,
+                                  .prompt = incoming.prompt,
+                                  .max_new_tokens = incoming.max_new_tokens,
+                                  .state = PREFILL};
+
+        if(!qwen3_request_init(engine->model, engine->tokenizer, request)) {
+            qwen3_request_free(request, engine->model->config.num_layers);
+
+            *request = (Qwen3Request){0};
+
+            return false;
+        }
+
+        request_queue_pop(&engine->waiting, &incoming);
+
+        engine->active_count++;
+
+        printf("[admit] request %u -> slot %zu\n", request->request_id, i);
+    }
+
+    return true;
+}
+
+bool qwen3_generate(Qwen3Engine* engine) {
+    if(!engine || !engine->model || !engine->tokenizer)
+        return false;
+
+    size_t iteration = 0;
+
+    while(!request_queue_empty(&engine->waiting) || engine->active_count > 0) {
+        // admit new requests into available slots
+
+        if(!qwen3_engine_admit(engine))
+            return false;
+
+        // ensure our buffers can hold the current batch
+
+        if(!qwen3_engine_prepare_buffers(engine))
+            return false;
+
+        // construct a batch of prefill and decode tokens
+
+        if(!qwen3_build_batch(engine->active,
+                              MAX_ACTIVE_REQUESTS,
+                              engine->batch,
+                              engine->batch_capacity,
+                              &engine->batch_size))
+            return false;
+
+        if(engine->batch_size == 0)
+            return false;
+
+        printf("[step %zu] active=%zu waiting=%zu tokens=%zu\n",
+               iteration++,
+               engine->active_count,
+               engine->waiting.count,
+               engine->batch_size);
+
+        // process the current batch
+
+        if(!qwen3_forward(engine->model,
+                          engine->active,
+                          MAX_ACTIVE_REQUESTS,
+                          engine->batch,
+                          engine->batch_size,
+                          engine->logits))
+            return false;
+
+        // sample the next token for each participating request
+
+        if(!qwen3_engine_sample(engine))
+            return false;
+
+        // return completed responses and free their slots
+
+        if(!qwen3_engine_retire(engine))
+            return false;
+    }
+
+    return true;
 }
 
 int main(int argc, char** argv) {
@@ -3252,9 +3370,8 @@ int main(int argc, char** argv) {
 
     _Static_assert(sizeof(block_q8_0) == 34, "Invalid Q8_0 block size");
 
-    // prepare the model and tokenizer
-
     struct Qwen3Tokenizer tokenizer = {0};
+
     struct Qwen3Model* model = prepare_model(argv[1], &tokenizer);
 
     if(!model) {
@@ -3263,46 +3380,52 @@ int main(int argc, char** argv) {
     }
 
     printf(
-        "Loaded Qwen3 GGUF successfully: %u layers, %llu tensors, %u hidden "
-        "size\n",
+        "Loaded Qwen3 GGUF successfully: "
+        "%u layers, %llu tensors, %u hidden size\n",
         model->config.num_layers,
         (unsigned long long)model->header.tensor_count,
         model->config.hidden_size);
 
-    // for now we're doing static batching, so we're hardcoding
-    // our requests, their sequence ids and generation limits
+    Qwen3Engine engine = {.model = model, .tokenizer = &tokenizer};
 
-    // Right now, our main() is essentially pretending that three users
-    // submitted requests at the same time.
-
-    Qwen3Request requests[] = {
-        {.seq_id = 0,
-         .prompt = "Explain what a computer is in one sentence. /no_think",
-         .max_new_tokens = 16,
-         .state = PREFILL},
-
-        {.seq_id = 1,
+    IncomingRequest requests[] = {
+        {.request_id = 100,
+         .prompt = "What is a computer? /no_think",
+         .max_new_tokens = 8},
+        {.request_id = 101,
          .prompt = "What is gravity? /no_think",
-         .max_new_tokens = 32,
-         .state = PREFILL},
-
-        {.seq_id = 2,
-         .prompt = "Explain how the internet works. /no_think",
-         .max_new_tokens = 24,
-         .state = PREFILL}};
+         .max_new_tokens = 32},
+        {.request_id = 102,
+         .prompt = "How does the internet work? /no_think",
+         .max_new_tokens = 24},
+        {.request_id = 103,
+         .prompt = "What is electricity? /no_think",
+         .max_new_tokens = 16},
+        {.request_id = 104,
+         .prompt = "What is machine learning? /no_think",
+         .max_new_tokens = 24},
+        {.request_id = 105,
+         .prompt = "Why is the sky blue? /no_think",
+         .max_new_tokens = 16}};
 
     size_t num_requests = sizeof(requests) / sizeof(requests[0]);
 
-    // generate responses for all our requests
+    for(size_t i = 0; i < num_requests; i++) {
+        if(!qwen3_engine_submit(&engine, requests[i])) {
+            fprintf(stderr, "Failed to submit request\n");
 
-    bool success = qwen3_generate(model, &tokenizer, requests, num_requests);
+            qwen3_engine_destroy(&engine);
+
+            return 1;
+        }
+    }
+
+    bool success = qwen3_generate(&engine);
 
     if(!success)
         fprintf(stderr, "Generation failed\n");
 
-    // free all the resources regardless of whether generation succeeded
-
-    qwen3_engine_destroy(model, &tokenizer, requests, num_requests);
+    qwen3_engine_destroy(&engine);
 
     return success ? 0 : 1;
 }
