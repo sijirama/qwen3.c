@@ -3287,9 +3287,7 @@ bool qwen3_engine_admit(Qwen3Engine* engine) {
 
         if(!qwen3_request_init(engine->model, engine->tokenizer, request)) {
             qwen3_request_free(request, engine->model->config.num_layers);
-
             *request = (Qwen3Request){0};
-
             return false;
         }
 
