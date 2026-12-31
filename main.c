@@ -141,6 +141,7 @@ typedef struct {
 
     const char* prompt;
     struct TokenIDs prompt_ids;
+    size_t prefill_processed;  // prompt tokens successfully added to the cache
 
     KVCache* caches;
 
@@ -195,6 +196,14 @@ typedef struct {
 
 #define MAX_WAITING_REQUESTS 128
 #define MAX_ACTIVE_REQUESTS 4
+
+// total token budget for one forward pass (prefill + decode)
+#ifndef MAX_BATCH_TOKENS
+#define MAX_BATCH_TOKENS 256
+#endif
+
+_Static_assert(MAX_BATCH_TOKENS >= MAX_ACTIVE_REQUESTS,
+               "batch budget must fit at least one token per active request");
 
 // circular fifo queue
 typedef struct {
@@ -2023,16 +2032,14 @@ static bool linear_q8_0_avx2(const struct Tensor* weight,
 
 #pragma omp parallel for collapse(2) schedule(static)
     for(size_t t = 0; t < n_tokens; t++) {
-        const float* x = input + t * in_features;
-
         for(size_t o = 0; o < out_features; o++) {
+            const float* x = input + t * in_features;
             const block_q8_0* row = blocks + o * blocks_per_row;
 
             output[t * out_features + o] =
                 dot_q8_0_avx2(x, row, blocks_per_row);
         }
     }
-
     return true;
 }
 #endif
@@ -2974,6 +2981,7 @@ bool qwen3_request_init(struct Qwen3Model* model,
     if(!request->generated)
         return false;
 
+    request->prefill_processed = 0;
     request->generated_count = 0;
     request->state = PREFILL;
 
@@ -3004,22 +3012,19 @@ void qwen3_request_free(Qwen3Request* request, size_t num_layers) {
     request->caches = NULL;
     request->prompt_ids.items = NULL;
     request->prompt_ids.count = 0;
+    request->prefill_processed = 0;
     request->generated = NULL;
     request->generated_count = 0;
     request->state = FINISHED;
 }
 
 /*
- * constructs the batch of tokens we want to process in the
- * current forward pass.
+ * construct a batch within our token budget. decode requests get
+ * one token each first, then prefill requests share the remaining
+ * budget. only the last token of a complete prompt needs logits.
  *
- * if a request is in prefill, we add all its prompt tokens
- * to the batch and only compute logits for the last token.
- *
- * if it's in decode, we add the last generated token and
- * compute logits for it.
- *
- * if the request is finished, we simply skip it.
+ * building a batch does not advance the request's prefill cursor;
+ * we only commit that progress after a successful forward pass.
  */
 
 bool qwen3_build_batch(Qwen3Request* requests,
@@ -3027,10 +3032,14 @@ bool qwen3_build_batch(Qwen3Request* requests,
                        BatchToken* batch,
                        size_t batch_capacity,
                        size_t* batch_size) {
-    if(!requests || !batch || !batch_size)
+    if(!requests || !batch || !batch_size || num_requests == 0 ||
+       num_requests > MAX_ACTIVE_REQUESTS || batch_capacity < num_requests)
         return false;
 
     *batch_size = 0;
+    size_t chunks[MAX_ACTIVE_REQUESTS] = {0};
+
+    // 1. give every decoding request one token before scheduling prefills
 
     for(size_t i = 0; i < num_requests; i++) {
         Qwen3Request* request = &requests[i];
@@ -3038,22 +3047,17 @@ bool qwen3_build_batch(Qwen3Request* requests,
         if(request->state == EMPTY || request->state == FINISHED)
             continue;
 
-        if(request->state == PREFILL) {
-            size_t count = request->prompt_ids.count;
+        if(request->seq_id != i || !request->prompt_ids.items ||
+           request->prompt_ids.count == 0)
+            return false;
 
-            if(count == 0 || count > batch_capacity - *batch_size)
-                return false;
-
-            for(size_t j = 0; j < count; j++) {
-                batch[(*batch_size)++] =
-                    (BatchToken){.token_id = request->prompt_ids.items[j],
-                                 .seq_id = request->seq_id,
-                                 .position = j,
-                                 .needs_logits = (j == count - 1)};
-            }
-
-        } else if(request->state == DECODE) {
-            if(request->generated_count == 0 || *batch_size == batch_capacity)
+        if(request->state == DECODE) {
+            if(!request->generated || request->generated_count == 0 ||
+               request->generated_count >= request->max_new_tokens ||
+               request->prefill_processed != request->prompt_ids.count ||
+               request->generated_count - 1 >
+                   SIZE_MAX - request->prompt_ids.count ||
+               *batch_size == batch_capacity)
                 return false;
 
             batch[(*batch_size)++] = (BatchToken){
@@ -3063,8 +3067,56 @@ bool qwen3_build_batch(Qwen3Request* requests,
                     request->prompt_ids.count + request->generated_count - 1,
                 .needs_logits = true};
 
+        } else if(request->state == PREFILL) {
+            if(request->prefill_processed >= request->prompt_ids.count)
+                return false;
         } else {
             return false;
+        }
+    }
+
+    // 2. share the remaining budget round-robin across pending prefills
+    // this also redistributes unused budget from shorter prompts
+
+    size_t remaining = batch_capacity - *batch_size;
+
+    while(remaining > 0) {
+        bool assigned = false;
+
+        for(size_t i = 0; i < num_requests && remaining > 0; i++) {
+            Qwen3Request* request = &requests[i];
+
+            if(request->state != PREFILL)
+                continue;
+
+            size_t pending =
+                request->prompt_ids.count - request->prefill_processed;
+
+            if(chunks[i] == pending)
+                continue;
+
+            chunks[i]++;
+            remaining--;
+            assigned = true;
+        }
+
+        if(!assigned)
+            break;
+    }
+
+    // 3. append each selected prompt chunk in sequence order
+
+    for(size_t i = 0; i < num_requests; i++) {
+        Qwen3Request* request = &requests[i];
+
+        for(size_t j = 0; j < chunks[i]; j++) {
+            size_t position = request->prefill_processed + j;
+
+            batch[(*batch_size)++] = (BatchToken){
+                .token_id = request->prompt_ids.items[position],
+                .seq_id = request->seq_id,
+                .position = position,
+                .needs_logits = (position == request->prompt_ids.count - 1)};
         }
     }
 
@@ -3101,38 +3153,18 @@ void qwen3_engine_destroy(Qwen3Engine* engine) {
 }
 
 bool qwen3_engine_prepare_buffers(Qwen3Engine* engine) {
-    size_t required_capacity = 0;
+    // allocate a fixed batch buffer for our global token budget
 
-    for(size_t i = 0; i < MAX_ACTIVE_REQUESTS; i++) {
-        Qwen3Request* request = &engine->active[i];
-
-        size_t count = 0;
-
-        if(request->state == PREFILL)
-            count = request->prompt_ids.count;
-        else if(request->state == DECODE)
-            count = 1;
-
-        if(count > SIZE_MAX - required_capacity)
+    if(!engine->batch) {
+        if(MAX_BATCH_TOKENS > SIZE_MAX / sizeof(BatchToken))
             return false;
 
-        required_capacity += count;
-    }
+        engine->batch = malloc(MAX_BATCH_TOKENS * sizeof(BatchToken));
 
-    // grow the batch buffer when the current batch needs more space
-
-    if(required_capacity > engine->batch_capacity) {
-        if(required_capacity > SIZE_MAX / sizeof(BatchToken))
+        if(!engine->batch)
             return false;
 
-        BatchToken* batch =
-            realloc(engine->batch, required_capacity * sizeof(BatchToken));
-
-        if(!batch)
-            return false;
-
-        engine->batch = batch;
-        engine->batch_capacity = required_capacity;
+        engine->batch_capacity = MAX_BATCH_TOKENS;
     }
 
     // allocate one logits row for each possible active slot
@@ -3157,6 +3189,42 @@ bool qwen3_engine_prepare_buffers(Qwen3Engine* engine) {
     return true;
 }
 
+// commit successfully processed prompt tokens before sampling.
+// incomplete prefills remain in the prefill state for the next batch.
+
+bool qwen3_engine_commit_prefill(Qwen3Engine* engine) {
+    size_t processed[MAX_ACTIVE_REQUESTS];
+
+    for(size_t i = 0; i < MAX_ACTIVE_REQUESTS; i++)
+        processed[i] = engine->active[i].prefill_processed;
+
+    for(size_t t = 0; t < engine->batch_size; t++) {
+        const BatchToken* token = &engine->batch[t];
+
+        if(token->seq_id >= MAX_ACTIVE_REQUESTS)
+            return false;
+
+        Qwen3Request* request = &engine->active[token->seq_id];
+
+        if(request->state == PREFILL) {
+            if(token->position != processed[token->seq_id] ||
+               token->position >= request->prompt_ids.count ||
+               token->needs_logits !=
+                   (token->position == request->prompt_ids.count - 1))
+                return false;
+
+            processed[token->seq_id]++;
+        } else if(request->state != DECODE) {
+            return false;
+        }
+    }
+
+    for(size_t i = 0; i < MAX_ACTIVE_REQUESTS; i++)
+        engine->active[i].prefill_processed = processed[i];
+
+    return true;
+}
+
 bool qwen3_engine_sample(Qwen3Engine* engine) {
     size_t vocab_size = engine->model->config.vocab_size;
 
@@ -3174,7 +3242,8 @@ bool qwen3_engine_sample(Qwen3Engine* engine) {
         if(request->state != PREFILL && request->state != DECODE)
             return false;
 
-        if(request->generated_count >= request->max_new_tokens)
+        if(request->prefill_processed != request->prompt_ids.count ||
+           request->generated_count >= request->max_new_tokens)
             return false;
 
         const float* logits = engine->logits + token->seq_id * vocab_size;
@@ -3330,11 +3399,22 @@ bool qwen3_generate(Qwen3Engine* engine) {
         if(engine->batch_size == 0)
             return false;
 
-        printf("[step %zu] active=%zu waiting=%zu tokens=%zu\n",
-               iteration++,
-               engine->active_count,
-               engine->waiting.count,
-               engine->batch_size);
+        size_t decode_tokens = 0;
+
+        for(size_t t = 0; t < engine->batch_size; t++) {
+            if(engine->active[engine->batch[t].seq_id].state == DECODE)
+                decode_tokens++;
+        }
+
+        printf(
+            "[step %zu] active=%zu waiting=%zu tokens=%zu prefill=%zu "
+            "decode=%zu\n",
+            iteration++,
+            engine->active_count,
+            engine->waiting.count,
+            engine->batch_size,
+            engine->batch_size - decode_tokens,
+            decode_tokens);
 
         // process the current batch
 
@@ -3346,7 +3426,12 @@ bool qwen3_generate(Qwen3Engine* engine) {
                           engine->logits))
             return false;
 
-        // sample the next token for each participating request
+        // only advance prefill progress after a successful forward pass
+
+        if(!qwen3_engine_commit_prefill(engine))
+            return false;
+
+        // sample only requests whose batch token needs logits
 
         if(!qwen3_engine_sample(engine))
             return false;

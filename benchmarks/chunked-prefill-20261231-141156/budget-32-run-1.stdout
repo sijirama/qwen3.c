@@ -1,0 +1,83 @@
+tokenizer.ggml.pre: qwen2
+Loaded Qwen3 GGUF successfully: 28 layers, 310 tensors, 1024 hidden size
+[admit] request 100 -> slot 0
+[admit] request 101 -> slot 1
+[admit] request 102 -> slot 2
+[admit] request 103 -> slot 3
+[step 0] active=4 waiting=2 tokens=32 prefill=32 decode=0
+[step 1] active=4 waiting=2 tokens=31 prefill=31 decode=0
+[step 2] active=4 waiting=2 tokens=4 prefill=0 decode=4
+[step 3] active=4 waiting=2 tokens=4 prefill=0 decode=4
+[step 4] active=4 waiting=2 tokens=4 prefill=0 decode=4
+[step 5] active=4 waiting=2 tokens=4 prefill=0 decode=4
+[step 6] active=4 waiting=2 tokens=4 prefill=0 decode=4
+[step 7] active=4 waiting=2 tokens=4 prefill=0 decode=4
+[step 8] active=4 waiting=2 tokens=4 prefill=0 decode=4
+
+Request 100: <think>
+
+</think>
+
+A computer is a
+[retire] request 100 -> slot 0 freed
+[admit] request 104 -> slot 0
+[step 9] active=4 waiting=1 tokens=19 prefill=16 decode=3
+[step 10] active=4 waiting=1 tokens=4 prefill=0 decode=4
+[step 11] active=4 waiting=1 tokens=4 prefill=0 decode=4
+[step 12] active=4 waiting=1 tokens=4 prefill=0 decode=4
+[step 13] active=4 waiting=1 tokens=4 prefill=0 decode=4
+[step 14] active=4 waiting=1 tokens=4 prefill=0 decode=4
+[step 15] active=4 waiting=1 tokens=4 prefill=0 decode=4
+[step 16] active=4 waiting=1 tokens=4 prefill=0 decode=4
+
+Request 103: <think>
+
+</think>
+
+Electricity is a physical phenomenon that occurs when there is a
+[retire] request 103 -> slot 3 freed
+[admit] request 105 -> slot 3
+[step 17] active=4 waiting=0 tokens=20 prefill=17 decode=3
+[step 18] active=4 waiting=0 tokens=4 prefill=0 decode=4
+[step 19] active=4 waiting=0 tokens=4 prefill=0 decode=4
+[step 20] active=4 waiting=0 tokens=4 prefill=0 decode=4
+[step 21] active=4 waiting=0 tokens=4 prefill=0 decode=4
+[step 22] active=4 waiting=0 tokens=4 prefill=0 decode=4
+[step 23] active=4 waiting=0 tokens=4 prefill=0 decode=4
+[step 24] active=4 waiting=0 tokens=4 prefill=0 decode=4
+
+Request 102: <think>
+
+</think>
+
+The internet works through a combination of **wireless communication technologies** and **networked devices**.
+[retire] request 102 -> slot 2 freed
+[step 25] active=3 waiting=0 tokens=3 prefill=0 decode=3
+[step 26] active=3 waiting=0 tokens=3 prefill=0 decode=3
+[step 27] active=3 waiting=0 tokens=3 prefill=0 decode=3
+[step 28] active=3 waiting=0 tokens=3 prefill=0 decode=3
+[step 29] active=3 waiting=0 tokens=3 prefill=0 decode=3
+[step 30] active=3 waiting=0 tokens=3 prefill=0 decode=3
+[step 31] active=3 waiting=0 tokens=3 prefill=0 decode=3
+[step 32] active=3 waiting=0 tokens=3 prefill=0 decode=3
+
+Request 104: <think>
+
+</think>
+
+Machine learning is a subset of artificial intelligence that focuses on building systems that can learn patterns from data without
+[retire] request 104 -> slot 0 freed
+
+Request 101: <think>
+
+</think>
+
+Gravity is a fundamental force in physics that attracts every object with mass toward the center of the Earth or another massive body. It is the force
+[retire] request 101 -> slot 1 freed
+
+Request 105: <think>
+
+</think>
+
+The sky appears blue because of the way light interacts with the
+[retire] request 105 -> slot 3 freed

@@ -1,0 +1,8 @@
+Median across runs (TTFT from generation start includes queue wait; throughput excludes model loading)
+budget    wall s     gen s   tok/s    TTFT ms    TPOT ms   ITL p95 ms   RSS MiB   mixed partial  IDs/text
+   256    10.850    10.783   11.13     3746.4      264.0        492.1     653.4       2       0      PASS
+     8     7.500     7.445   16.12     2827.6      169.0        411.0     650.5       8      13      PASS
+    16     6.710     6.655   18.03     2436.0      152.6        291.1     652.7       4       5      PASS
+    32     6.550     6.501   18.46     2363.6      152.2        279.6     652.7       2       1      PASS
+Budget, decode priority, share fairness, causal positions, cache lengths and finite sampled logits: checked by every run.
+PASS: all runs completed, mixed/chunked paths exercised, output IDs/text match reference.

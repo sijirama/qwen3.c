@@ -1,0 +1,9 @@
+model=models/Qwen3-0.6B-Q8_0.gguf
+source=main.c
+threads=8
+runs=1
+compiler=gcc
+flags=-O3 -std=c11 -Wall -Wextra -mavx2 -mfma -fopenmp
+logit_dumps=0
+gcc (Ubuntu 11.4.0-1ubuntu1~22.04.3) 11.4.0
+d473a2d80d31cf52faa13e828f2a8954a74ed9178d5c84d6033175425cb3f967  main.c
