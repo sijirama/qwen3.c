@@ -150,6 +150,7 @@ typedef struct {
     size_t max_new_tokens;
 
     RequestState state;
+    uint64_t arrival_order;
 } Qwen3Request;
 
 /*
@@ -213,6 +214,16 @@ typedef struct {
     size_t count;
 } RequestQueue;
 
+typedef enum {
+    SCHED_ROUND_ROBIN,
+    SCHED_FCFS,
+    SCHED_SHORTEST_PREFILL
+} SchedulingPolicy;
+
+typedef struct {
+    size_t tokens[MAX_ACTIVE_REQUESTS];
+} SchedulePlan;
+
 typedef struct {
     struct Qwen3Model* model;
     struct Qwen3Tokenizer* tokenizer;
@@ -227,6 +238,9 @@ typedef struct {
     size_t batch_size;
 
     float* logits;
+
+    SchedulingPolicy policy;
+    uint64_t next_arrival_order;
 } Qwen3Engine;
 
 // =======================================================
@@ -3019,97 +3033,91 @@ void qwen3_request_free(Qwen3Request* request, size_t num_layers) {
 }
 
 /*
- * construct a batch within our token budget. decode requests get
- * one token each first, then prefill requests share the remaining
- * budget. only the last token of a complete prompt needs logits.
+ * construct batch tokens from the scheduler's plan. all scheduling
+ * decisions have already been made; this function only packs the
+ * selected tokens and validates their positions.
  *
- * building a batch does not advance the request's prefill cursor;
- * we only commit that progress after a successful forward pass.
+ * decode tokens are packed first, followed by prefill chunks in slot
+ * order. prefill progress is committed only after a successful forward.
  */
 
 bool qwen3_build_batch(Qwen3Request* requests,
                        size_t num_requests,
+                       const SchedulePlan* plan,
                        BatchToken* batch,
                        size_t batch_capacity,
                        size_t* batch_size) {
-    if(!requests || !batch || !batch_size || num_requests == 0 ||
-       num_requests > MAX_ACTIVE_REQUESTS || batch_capacity < num_requests)
+    if(!requests || !plan || !batch || !batch_size || num_requests == 0 ||
+       num_requests > MAX_ACTIVE_REQUESTS)
         return false;
 
     *batch_size = 0;
-    size_t chunks[MAX_ACTIVE_REQUESTS] = {0};
+    size_t total = 0;
 
-    // 1. give every decoding request one token before scheduling prefills
+    // validate the plan before writing any batch tokens
 
     for(size_t i = 0; i < num_requests; i++) {
-        Qwen3Request* request = &requests[i];
+        const Qwen3Request* request = &requests[i];
+        const size_t count = plan->tokens[i];
 
-        if(request->state == EMPTY || request->state == FINISHED)
+        if(count > batch_capacity - total)
+            return false;
+
+        total += count;
+
+        if(request->state == EMPTY || request->state == FINISHED) {
+            if(count != 0)
+                return false;
             continue;
+        }
 
         if(request->seq_id != i || !request->prompt_ids.items ||
            request->prompt_ids.count == 0)
             return false;
 
         if(request->state == DECODE) {
-            if(!request->generated || request->generated_count == 0 ||
+            if(count != 1 || !request->generated ||
+               request->generated_count == 0 ||
                request->generated_count >= request->max_new_tokens ||
                request->prefill_processed != request->prompt_ids.count ||
                request->generated_count - 1 >
-                   SIZE_MAX - request->prompt_ids.count ||
-               *batch_size == batch_capacity)
+                   SIZE_MAX - request->prompt_ids.count)
                 return false;
 
-            batch[(*batch_size)++] = (BatchToken){
-                .token_id = request->generated[request->generated_count - 1],
-                .seq_id = request->seq_id,
-                .position =
-                    request->prompt_ids.count + request->generated_count - 1,
-                .needs_logits = true};
-
         } else if(request->state == PREFILL) {
-            if(request->prefill_processed >= request->prompt_ids.count)
+            if(request->prefill_processed >= request->prompt_ids.count ||
+               count > request->prompt_ids.count - request->prefill_processed)
                 return false;
         } else {
             return false;
         }
     }
 
-    // 2. share the remaining budget round-robin across pending prefills
-    // this also redistributes unused budget from shorter prompts
-
-    size_t remaining = batch_capacity - *batch_size;
-
-    while(remaining > 0) {
-        bool assigned = false;
-
-        for(size_t i = 0; i < num_requests && remaining > 0; i++) {
-            Qwen3Request* request = &requests[i];
-
-            if(request->state != PREFILL)
-                continue;
-
-            size_t pending =
-                request->prompt_ids.count - request->prefill_processed;
-
-            if(chunks[i] == pending)
-                continue;
-
-            chunks[i]++;
-            remaining--;
-            assigned = true;
-        }
-
-        if(!assigned)
-            break;
-    }
-
-    // 3. append each selected prompt chunk in sequence order
+    // pack the decode tokens selected by the scheduler
 
     for(size_t i = 0; i < num_requests; i++) {
-        Qwen3Request* request = &requests[i];
+        const Qwen3Request* request = &requests[i];
 
-        for(size_t j = 0; j < chunks[i]; j++) {
+        if(request->state != DECODE)
+            continue;
+
+        batch[(*batch_size)++] = (BatchToken){
+            .token_id = request->generated[request->generated_count - 1],
+            .seq_id = request->seq_id,
+            .position =
+                request->prompt_ids.count + request->generated_count - 1,
+            .needs_logits = true};
+    }
+
+    // pack exactly the number of prefill tokens assigned to each slot
+
+    for(size_t i = 0; i < num_requests; i++) {
+        const Qwen3Request* request = &requests[i];
+
+        if(request->state != PREFILL)
+            continue;
+
+        for(size_t j = 0; j < plan->tokens[i]; j++) {
             size_t position = request->prefill_processed + j;
 
             batch[(*batch_size)++] = (BatchToken){
@@ -3346,6 +3354,12 @@ bool qwen3_engine_admit(Qwen3Engine* engine) {
         if(request->state != EMPTY)
             continue;
 
+        // arrival order belongs to the request, not the reusable slot.
+        // fifo admission preserves the order in which requests were queued.
+
+        if(engine->next_arrival_order == UINT64_MAX)
+            return false;
+
         IncomingRequest incoming = engine->waiting.items[engine->waiting.head];
 
         *request = (Qwen3Request){.request_id = incoming.request_id,
@@ -3362,9 +3376,120 @@ bool qwen3_engine_admit(Qwen3Engine* engine) {
 
         request_queue_pop(&engine->waiting, &incoming);
 
+        request->arrival_order = engine->next_arrival_order++;
         engine->active_count++;
 
         printf("[admit] request %u -> slot %zu\n", request->request_id, i);
+    }
+
+    return true;
+}
+
+bool qwen3_schedule(Qwen3Engine* engine, SchedulePlan* plan) {
+    if(!engine || !plan)
+        return false;
+
+    if(!qwen3_engine_admit(engine))
+        return false;
+
+    memset(plan, 0, sizeof(*plan));
+
+    size_t remaining = MAX_BATCH_TOKENS;
+    size_t pending[MAX_ACTIVE_REQUESTS] = {0};
+
+    // 1. prioritize decode and calculate pending prefill tokens
+
+    for(size_t i = 0; i < MAX_ACTIVE_REQUESTS; i++) {
+        Qwen3Request* request = &engine->active[i];
+
+        if(request->state == DECODE) {
+            if(remaining == 0)
+                return false;
+
+            plan->tokens[i] = 1;
+            remaining--;
+
+        } else if(request->state == PREFILL) {
+            if(request->prefill_processed >= request->prompt_ids.count)
+                return false;
+
+            pending[i] = request->prompt_ids.count - request->prefill_processed;
+        }
+    }
+
+    // 2. distribute the remaining prefill budget
+
+    switch(engine->policy) {
+        case SCHED_ROUND_ROBIN: {
+            while(remaining > 0) {
+                bool assigned = false;
+
+                for(size_t i = 0; i < MAX_ACTIVE_REQUESTS && remaining > 0;
+                    i++) {
+                    if(pending[i] == 0)
+                        continue;
+
+                    plan->tokens[i]++;
+                    pending[i]--;
+                    remaining--;
+                    assigned = true;
+                }
+
+                if(!assigned)
+                    break;
+            }
+
+            break;
+        }
+
+        case SCHED_FCFS:
+        case SCHED_SHORTEST_PREFILL: {
+            while(remaining > 0) {
+                size_t best = SIZE_MAX;
+
+                // find the next request to prioritize
+
+                for(size_t i = 0; i < MAX_ACTIVE_REQUESTS; i++) {
+                    if(pending[i] == 0)
+                        continue;
+
+                    if(best == SIZE_MAX) {
+                        best = i;
+                        continue;
+                    }
+
+                    bool older = engine->active[i].arrival_order <
+                                 engine->active[best].arrival_order;
+
+                    if(engine->policy == SCHED_FCFS) {
+                        if(older)
+                            best = i;
+
+                    } else {
+                        if(pending[i] < pending[best] ||
+                           (pending[i] == pending[best] && older))
+                            best = i;
+                    }
+                }
+
+                if(best == SIZE_MAX)
+                    break;
+
+                // give the selected request as much budget as it needs
+
+                size_t count =
+                    pending[best] < remaining ? pending[best] : remaining;
+
+                plan->tokens[best] += count;
+                pending[best] -= count;
+                remaining -= count;
+            }
+
+            break;
+        }
+
+        default:
+            return false;
     }
 
     return true;
@@ -3377,9 +3502,11 @@ bool qwen3_generate(Qwen3Engine* engine) {
     size_t iteration = 0;
 
     while(!request_queue_empty(&engine->waiting) || engine->active_count > 0) {
-        // admit new requests into available slots
+        // admit requests and decide how many tokens each slot receives
 
-        if(!qwen3_engine_admit(engine))
+        SchedulePlan plan = {0};
+
+        if(!qwen3_schedule(engine, &plan))
             return false;
 
         // ensure our buffers can hold the current batch
@@ -3391,6 +3518,7 @@ bool qwen3_generate(Qwen3Engine* engine) {
 
         if(!qwen3_build_batch(engine->active,
                               MAX_ACTIVE_REQUESTS,
+                              &plan,
                               engine->batch,
                               engine->batch_capacity,
                               &engine->batch_size))
@@ -3446,8 +3574,25 @@ bool qwen3_generate(Qwen3Engine* engine) {
 }
 
 int main(int argc, char** argv) {
-    if(argc != 2) {
-        fprintf(stderr, "Usage: %s model.gguf\n", argv[0]);
+    const char* policy_name = "rr";
+    SchedulingPolicy policy = SCHED_ROUND_ROBIN;
+
+    if(argc == 4 && strcmp(argv[2], "--policy") == 0) {
+        policy_name = argv[3];
+    } else if(argc != 2) {
+        fprintf(stderr, "Usage: %s model.gguf [--policy rr|fcfs|shortest]\n",
+                argv[0]);
+        return 1;
+    }
+
+    if(strcmp(policy_name, "rr") == 0)
+        policy = SCHED_ROUND_ROBIN;
+    else if(strcmp(policy_name, "fcfs") == 0)
+        policy = SCHED_FCFS;
+    else if(strcmp(policy_name, "shortest") == 0)
+        policy = SCHED_SHORTEST_PREFILL;
+    else {
+        fprintf(stderr, "Unknown scheduling policy: %s\n", policy_name);
         return 1;
     }
 
@@ -3469,7 +3614,15 @@ int main(int argc, char** argv) {
         (unsigned long long)model->header.tensor_count,
         model->config.hidden_size);
 
-    Qwen3Engine engine = {.model = model, .tokenizer = &tokenizer};
+    Qwen3Engine engine = {
+        .model = model,
+        .tokenizer = &tokenizer,
+        .policy = policy,
+        .next_arrival_order = 0
+    };
+
+    printf("Scheduling policy: %s (batch budget: %zu tokens)\n",
+           policy_name, (size_t)MAX_BATCH_TOKENS);
 
     IncomingRequest requests[] = {
         {.request_id = 100,
